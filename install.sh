@@ -46,7 +46,7 @@ else
   printf '%s\n' 'Иначе HTTP-01 не сработает — используйте DNS-01 вручную у DNS-провайдера.'
   read -rp 'Проверили, что challenge достигает VPS? [yes/no]: ' ACK
 fi
-[[ $ACK == yes ]] || fail 'Установка отменена: подготовьте DNS/маршрутизацию.'
+[[ ${ACK,,} =~ ^(y|yes)$ ]] || fail 'Установка отменена: подготовьте DNS/маршрутизацию.'
 read -rp 'Email для уведомлений Let’s Encrypt (обязателен): ' CERT_EMAIL
 [[ $CERT_EMAIL =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || fail 'Некорректный email.'
 read -rp 'Порт панели [20000-60000] (Enter — случайный): ' PANEL_PORT
@@ -55,9 +55,12 @@ if [[ -z $PANEL_PORT ]]; then PANEL_PORT=$((20000 + $(od -An -N4 -tu4 /dev/urand
 (( PANEL_PORT >= 20000 && PANEL_PORT <= 60000 )) || fail 'Порт должен быть 20000–60000.'
 if command -v ss >/dev/null && ss -ltnH | awk '{print $4}' | grep -Eq ":${PANEL_PORT}$"; then fail 'Порт занят.'; fi
 [[ ! -e $PANEL_ENV ]] || fail 'Панель уже установлена. Скрипт не перезаписывает существующие учётные данные.'
-if [[ -e $NGINX_SITE ]]; then fail "Конфигурация Nginx уже существует: $NGINX_SITE"; fi
+if [[ -e $NGINX_SITE ]]; then
+  grep -Fxq "    server_name $DOMAIN;" "$NGINX_SITE" && ! grep -q 'ssl_certificate' "$NGINX_SITE" || fail "Конфигурация Nginx уже существует: $NGINX_SITE"
+  log 'Обнаружена незавершённая HTTP-установка для этого домена.'
+fi
 read -rp 'Продолжить установку пакетов и настройку сервисов? [yes/no]: ' CONFIRM
-[[ $CONFIRM == yes ]] || fail 'Отменено.'
+[[ ${CONFIRM,,} =~ ^(y|yes)$ ]] || fail 'Отменено.'
 
 log 'Обновление репозиториев и установка Nginx, Certbot, Python.'
 apt-get update
@@ -70,7 +73,8 @@ if [[ -f /etc/nginx/sites-enabled/default ]]; then
   log 'Отключение default nginx (файл не удаляется).'
   rm -f /etc/nginx/sites-enabled/default
 fi
-install -d -m 0755 "$WEB_DIR" /var/lib/letsencrypt/.well-known/acme-challenge
+install -d -m 0755 "$WEB_DIR" /var/lib/letsencrypt /var/lib/letsencrypt/.well-known /var/lib/letsencrypt/.well-known/acme-challenge
+chmod 0755 /var/lib/letsencrypt /var/lib/letsencrypt/.well-known /var/lib/letsencrypt/.well-known/acme-challenge
 install -d -m 0700 "$CONFIG_DIR"
 install -d -m 0755 "$APP_DIR"
 cat > "$WEB_DIR/index.html" <<'HTML'
@@ -95,13 +99,17 @@ NGINX
 # Challenge directory uses root, so alias challenge path must be rooted at intended location.
 # Replace alias with root directive to preserve URI suffix.
 sed -i 's|alias /var/lib/letsencrypt/.well-known/acme-challenge/;|root /var/lib/letsencrypt;|' "$NGINX_SITE"
-ln -s "$NGINX_SITE" /etc/nginx/sites-enabled/mollray.conf
+ln -sfn "$NGINX_SITE" /etc/nginx/sites-enabled/mollray.conf
 nginx -t
 systemctl enable --now nginx
 systemctl reload nginx
 
 log "Получение сертификата для $DOMAIN через HTTP-01."
+if [[ -s /etc/letsencrypt/live/$DOMAIN/fullchain.pem && -s /etc/letsencrypt/live/$DOMAIN/privkey.pem ]]; then
+  log "Используем существующий сертификат $DOMAIN."
+else
 certbot certonly --webroot -w /var/lib/letsencrypt --non-interactive --agree-tos -m "$CERT_EMAIL" --keep-until-expiring -d "$DOMAIN" || fail 'Certbot не выдал сертификат. Проверьте DNS/80, затем повторите настройку вручную; Nginx оставлен на HTTP.'
+fi
 
 log 'Установка Xray по официальному скрипту (после загрузки сохраняется локальная копия).'
 XRAY_INSTALLER=$(mktemp)
