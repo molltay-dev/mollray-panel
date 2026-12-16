@@ -197,7 +197,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if action == 'reality_public': payload['privateKey'] = request.get('privateKey')
         if action == 'certificate_prepare': payload['name'] = request.get('name')
         if action == 'telemt_apply':
-            for key in ('domain', 'port', 'secret'): payload[key] = request.get(key)
+            for key in ('domain', 'port', 'secret', 'users'): payload[key] = request.get(key)
         if action in ('xray_validate', 'xray_apply', 'site_write'): payload['content'] = request.get('content')
         if action == 'service':
             payload['name'] = request.get('name')
