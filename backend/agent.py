@@ -8,6 +8,9 @@ import tomllib
 import secrets
 import socket
 import ssl
+import ipaddress
+import urllib.parse
+import concurrent.futures
 import os
 import pathlib
 import grp
@@ -69,6 +72,7 @@ def validate_xray(config):
         raise ActionError(f'Ошибка JSON: строка {error.lineno}, столбец {error.colno}.') from error
     if not isinstance(data, dict):
         raise ActionError('Корень Xray JSON должен быть объектом.')
+    validate_stream_compatibility(data)
     binary = shutil.which('xray') or '/usr/local/bin/xray'
     with tempfile.TemporaryDirectory(prefix='mollray-xray-') as directory:
         draft = pathlib.Path(directory) / 'config.json'
@@ -278,6 +282,151 @@ def renew_certificates():
     if run('systemctl', 'is-active', 'xray.service')['ok']:
         run('systemctl', 'restart', 'xray.service', timeout=20, check=True)
 
+# The installed Xray remains the final authority; this matrix mirrors
+# Xray 26.11.9 for the transports exposed by the visual editor.
+REALITY_NETWORKS = frozenset(('tcp', 'raw', 'grpc', 'xhttp', 'splithttp'))
+VISUAL_NETWORKS = REALITY_NETWORKS | frozenset(('kcp', 'mkcp', 'ws', 'websocket', 'httpupgrade'))
+REALITY_TARGETS = (
+    'www.google.com', 'dl.google.com', 'www.microsoft.com',
+    'login.microsoftonline.com', 'www.apple.com', 'www.cloudflare.com',
+    'github.com', 'www.wikipedia.org', 'www.mozilla.org',
+    'www.adobe.com', 'www.intel.com', 'www.nvidia.com',
+    'www.samsung.com', 'www.oracle.com', 'www.amazon.com',
+)
+REALITY_PROBE_LOCK = threading.Lock()
+
+def validate_stream_compatibility(config):
+    for inbound in config.get('inbounds') or []:
+        if not isinstance(inbound, dict):
+            continue
+        stream = inbound.get('streamSettings') or {}
+        if not isinstance(stream, dict):
+            continue
+        network = (stream.get('network') or 'tcp')
+        security = (stream.get('security') or 'none')
+        if not isinstance(network, str) or not isinstance(security, str):
+            continue
+        network, security = network.lower(), security.lower()
+        tag = str(inbound.get('tag', 'inbound'))[:100]
+        if network in VISUAL_NETWORKS and security == 'reality' and network not in REALITY_NETWORKS:
+            raise ActionError(f'{tag}: REALITY доступен только для TCP/RAW, XHTTP и gRPC, а не {network}.')
+        if inbound.get('protocol') == 'vless' and network in VISUAL_NETWORKS:
+            settings = inbound.get('settings') or {}
+            if not isinstance(settings, dict):
+                continue
+            flows = [settings.get('flow')]
+            for client in (settings.get('clients') or settings.get('users') or []):
+                if isinstance(client, dict):
+                    flows.append(client.get('flow'))
+            if 'xtls-rprx-vision' in flows and (network not in ('tcp', 'raw') or security not in ('tls', 'reality')):
+                raise ActionError(f'{tag}: для Vision в визуальном редакторе используйте TCP/RAW с TLS или REALITY либо уберите Flow.')
+
+def normalize_reality_host(value):
+    if not isinstance(value, str) or not 1 <= len(value) <= 512:
+        raise ActionError('Укажите DNS-имя HTTPS-сайта.')
+    value = value.strip()
+    try:
+        # Accept a DNS name, name:443 or an HTTPS URL; only the origin is tested.
+        parsed = urllib.parse.urlsplit(value if '://' in value else 'https://' + value)
+        if parsed.scheme != 'https' or parsed.username is not None or parsed.password is not None or parsed.port not in (None, 443):
+            raise ValueError()
+        host = (parsed.hostname or '').rstrip('.').encode('idna').decode('ascii').lower()
+        labels = host.split('.')
+        if len(host) > 253 or len(labels) < 2 or not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) for label in labels):
+            raise ValueError()
+        if labels[-1].isdigit() or labels[-1] in ('localhost', 'local', 'internal', 'invalid', 'test', 'example', 'onion'):
+            raise ValueError()
+        return host
+    except (ValueError, UnicodeError):
+        raise ActionError('Нужно публичное DNS-имя или https://URL на порту 443, без логина и пароля.')
+
+def public_address(value):
+    addr = ipaddress.ip_address(value.split('%')[0])
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return addr.is_global and not (addr.is_multicast or addr.is_reserved or addr.is_loopback or addr.is_link_local)
+
+def probe_reality_host(host):
+    started = time.monotonic()
+    def result(ok, reason, **extra):
+        return {'host': host, 'ok': ok, 'reason': reason, 'latencyMs': round((time.monotonic() - started) * 1000), **extra}
+    try:
+        addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return result(False, 'DNS: адрес не найден')
+    # Never connect to a private or special-use address, including mixed DNS answers.
+    if not addresses or any(not public_address(row[4][0]) for row in addresses):
+        return result(False, 'DNS: непубличный или специальный IP')
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.set_alpn_protocols(['h2'])
+    deadline = started + 6
+    last_reason = 'TCP: соединение не установлено'
+    seen = set()
+    for family, kind, proto, _, sockaddr in sorted(addresses, key=lambda row: row[0] != socket.AF_INET):
+        if sockaddr in seen:
+            continue
+        seen.add(sockaddr)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or len(seen) > 4:
+            break
+        try:
+            # Connect to the checked numeric address, not a second DNS lookup.
+            with socket.socket(family, kind, proto) as sock:
+                sock.settimeout(min(2.5, remaining))
+                sock.connect(sockaddr)
+                sock.settimeout(max(0.1, min(2.5, deadline - time.monotonic())))
+                with ctx.wrap_socket(sock, server_hostname=host) as tls:
+                    if tls.version() != 'TLSv1.3':
+                        last_reason = 'TLS 1.3 не согласован'
+                        continue
+                    if tls.selected_alpn_protocol() != 'h2':
+                        last_reason = 'HTTP/2 (ALPN h2) не согласован'
+                        continue
+                    cert = tls.getpeercert()
+                    return result(True, 'TLS 1.3, h2, сертификат проверен',
+                                  tlsVersion=tls.version(), alpn='h2',
+                                  certificateExpires=cert.get('notAfter', ''),
+                                  target=host + ':443', serverName=host)
+        except ssl.SSLCertVerificationError:
+            last_reason = 'Сертификат не доверен или не соответствует домену'
+        except ssl.SSLError:
+            last_reason = 'TLS 1.3: ошибка рукопожатия'
+        except OSError:
+            last_reason = 'TCP/TLS: тайм-аут или соединение отклонено'
+    return result(False, last_reason)
+
+def scan_reality_worker(hosts):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        return list(pool.map(probe_reality_host, hosts))
+
+def scan_reality(request):
+    mode = request.get('mode', 'auto')
+    if mode == 'auto':
+        hosts = list(REALITY_TARGETS)
+    elif mode == 'custom':
+        hosts = [normalize_reality_host(request.get('host'))]
+    else:
+        raise ActionError('Неизвестный режим подбора цели.')
+    if not REALITY_PROBE_LOCK.acquire(blocking=False):
+        raise ActionError('Проверка целей уже выполняется.')
+    try:
+        # Isolate DNS/SSL worker so even a stuck resolver cannot hold the agent indefinitely.
+        try:
+            proc = subprocess.run([sys.executable, str(pathlib.Path(__file__).resolve()), '--probe-reality'],
+                                  input=json.dumps(hosts), capture_output=True, text=True, timeout=24)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise ActionError('Проверка целей не завершилась за 24 секунды.') from error
+        if proc.returncode:
+            raise ActionError('Не удалось выполнить проверку TLS-целей.')
+        results = json.loads(proc.stdout)
+        successful = sorted((item for item in results if item['ok']), key=lambda item: item['latencyMs'])
+        # Avoid always choosing the same first domain; choose among the fastest five.
+        selected = secrets.choice(successful[:5]) if successful else None
+        return {'ok': True, 'results': results, 'selected': selected, 'message': f'Проверено {len(results)}, подходят {len(successful)}.'}
+    finally:
+        REALITY_PROBE_LOCK.release()
+
 def reality_keys(request):
     binary = shutil.which('xray') or '/usr/local/bin/xray'
     private = request.get('privateKey')
@@ -293,26 +442,22 @@ def reality_keys(request):
             k, v = line.split(':', 1)
             values[k.lower().replace(' ', '')] = v.strip()
     public = values.get('publickey') or values.get('password(publickey)') or values.get('password')
-    if not public:
+    if not public or not re.fullmatch(r'[A-Za-z0-9_-]{43}', public):
         raise ActionError('Не удалось прочитать публичный ключ Xray.')
     if private is not None:
         return {'ok': True, 'publicKey': public}
     private = values.get('privatekey')
-    if not private:
+    if not private or not re.fullmatch(r'[A-Za-z0-9_-]{43}', private):
         raise ActionError('Не удалось прочитать приватный ключ Xray.')
-    for host in ('www.microsoft.com', 'www.apple.com', 'www.cloudflare.com'):
-        try:
-            ctx = ssl.create_default_context()
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-            ctx.set_alpn_protocols(['h2'])
-            with socket.create_connection((host, 443), timeout=3) as sock:
-                with ctx.wrap_socket(sock, server_hostname=host) as tls:
-                    if tls.selected_alpn_protocol() != 'h2':
-                        continue
-            return {'ok': True, 'privateKey': private, 'publicKey': public, 'shortId': secrets.token_hex(8), 'target': host + ':443', 'serverName': host}
-        except OSError:
-            continue
-    raise ActionError('Не найдена доступная TLS 1.3 / h2 цель.')
+    return {'ok': True, 'privateKey': private, 'publicKey': public, 'shortId': secrets.token_hex(8)}
+
+def reality_generate():
+    # Keep the older combined endpoint compatible with the previous frontend.
+    scan = scan_reality({'mode': 'auto'})
+    if not scan['selected']:
+        raise ActionError('Не найдена доступная TLS 1.3 / h2 цель.')
+    keys = reality_keys({})
+    return {**keys, 'target': scan['selected']['target'], 'serverName': scan['selected']['serverName']}
 
 def dispatch(request):
     if not isinstance(request, dict):
@@ -322,7 +467,9 @@ def dispatch(request):
     if action == 'certificates': return certificate_names()
     if action == 'certificate_prepare':
         with LOCK: return prepare_certificate(request.get('name'))
-    if action == 'reality_generate': return reality_keys({})
+    if action == 'reality_generate': return reality_generate()
+    if action == 'reality_scan': return scan_reality(request)
+    if action == 'reality_keypair': return reality_keys({})
     if action == 'reality_public': return reality_keys(request)
     if action == 'telemt_read': return telemt_read()
     if action == 'telemt_apply': return telemt_apply(request)
@@ -392,7 +539,12 @@ def main():
         SOCKET.unlink(missing_ok=True)
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['--renew-certificates']:
+    if sys.argv[1:] == ['--probe-reality']:
+        hosts = json.load(sys.stdin)
+        if not isinstance(hosts, list) or not 1 <= len(hosts) <= len(REALITY_TARGETS):
+            raise SystemExit('Invalid probe list')
+        print(json.dumps(scan_reality_worker([normalize_reality_host(host) for host in hosts])))
+    elif sys.argv[1:] == ['--renew-certificates']:
         renew_certificates()
     else:
         main()
