@@ -102,6 +102,12 @@ class SubscriptionTests(unittest.TestCase):
                 subs.validate_path(path,'/secret/admin/')
         with self.assertRaises(subs.SubscriptionError):
             subs.mutate(cfg,records,{'operation':'create','name':'duplicate','path':records[0]['path'],'tags':['ws']},DOMAIN,'')
+    def test_public_plaintext_vless_trojan_not_eligible(self):
+        cfg=config()
+        for inbound in cfg['inbounds']:
+            if inbound['protocol'] in ('vless','trojan'):
+                inbound['streamSettings']['security']='none'
+        self.assertEqual({i['tag'] for i in subs.inventory(cfg)},{'vmess'})
     def test_duplicate_tags_and_advanced_encryption_not_eligible(self):
         cfg=config()
         duplicate=copy.deepcopy(cfg['inbounds'][0]);cfg['inbounds'].append(duplicate)
@@ -125,7 +131,7 @@ class SubscriptionTests(unittest.TestCase):
             cfg=config();raw=json.dumps(cfg)
             file=Path(tmp)/'xray.json';file.write_text(raw)
             records=create_record(cfg,['raw'])
-            with patch.object(agent,'XRAY_CONFIG',file),patch.object(agent,'BACKUPS',Path(tmp)/'backups'),patch.object(agent,'validate_xray',return_value={'ok':True}),patch.object(agent,'run',return_value={'ok':True,'message':'active','code':0}),patch.object(agent,'reality_keys',return_value={'publicKey':PUB}),patch.object(subs,'site_settings',return_value=(DOMAIN,'')),patch.object(subs,'publish',side_effect=OSError('disk full')):
+            with patch.object(agent,'XRAY_CONFIG',file),patch.object(agent,'BACKUPS',Path(tmp)/'backups'),patch.object(agent,'validate_xray',return_value={'ok':True}),patch.object(agent,'run',return_value={'ok':True,'message':'active','code':0}),patch.object(agent,'reality_keys',return_value={'publicKey':PUB}),patch.object(subs,'STATE',Path(tmp)/'feeds.json'),patch.object(subs,'site_settings',return_value=(DOMAIN,'')),patch.object(subs,'publish',side_effect=OSError('disk full')):
                 with self.assertRaises(agent.ActionError):
                     agent.apply_xray(json.dumps(cfg),subscription_records=records)
                 self.assertEqual(file.read_text(),raw)
