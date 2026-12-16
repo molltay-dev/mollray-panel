@@ -60,6 +60,7 @@ async function inbounds(){
  },'primary');
  controls.append(check,apply);
  box.append(controls);
+ function exportInbound(v){if(dirty||editing){flash('Сначала сохраните и примените конфигурацию: ссылки должны соответствовать запущенному Xray.',true);return}return showLinks(v)}
  function draw(){
  summary.textContent=config.inbounds.length+' подключений'+(dirty?' · Есть несохранённые изменения':' · Конфигурация VPS');
  list.replaceChildren();
@@ -70,8 +71,8 @@ async function inbounds(){
  config.inbounds.forEach((v,i)=>{
  const row=create('tr'), st=v.streamSettings||{}, clients=v.settings?.clients||v.settings?.accounts||[];
  for(const value of [v.tag||'—',v.protocol,v.port,st.network||'tcp',st.security||'none',clients.length])row.append(create('td',String(value??'—')));
- const actions=create('td');actions.append(button('Правка',()=>edit(i)),button('Ссылки',()=>showLinks(v)),button('Копия',()=>{if(editing)return;const copy=clone(v);copy.tag=(v.tag||'inbound')+'-copy';config.inbounds.push(copy);dirty=true;draw();edit(config.inbounds.length-1)}),button('×',()=>{if(editing)return;if(confirm('Удалить inbound '+(v.tag||i+1)+'?')){config.inbounds.splice(i,1);dirty=true;draw()}},'danger'));row.append(actions);body.append(row);
- if(clients.length){const detail=create('tr'),cell=create('td');cell.colSpan=7;const exp=create('details');exp.append(create('summary','Клиенты: '+clients.length));for(const c of clients){const line=create('div',undefined,'client-line');line.append(create('span',c.email||c.user||c.id||'Без имени'));if(v.settings?.clients)line.append(button('Ссылка',()=>showLinks({...v,settings:{...v.settings,clients:[c]}})));exp.append(line)}cell.append(exp);detail.append(cell);body.append(detail)}
+ const actions=create('td');actions.append(button('Правка',()=>edit(i)),button('Ссылки',()=>exportInbound(v)),button('Копия',()=>{if(editing)return;const copy=clone(v);copy.tag=(v.tag||'inbound')+'-copy';config.inbounds.push(copy);dirty=true;draw();edit(config.inbounds.length-1)}),button('×',()=>{if(editing)return;if(confirm('Удалить inbound '+(v.tag||i+1)+'?')){config.inbounds.splice(i,1);dirty=true;draw()}},'danger'));row.append(actions);body.append(row);
+ if(clients.length){const detail=create('tr'),cell=create('td');cell.colSpan=7;const exp=create('details');exp.append(create('summary','Клиенты: '+clients.length));for(const c of clients){const line=create('div',undefined,'client-line');line.append(create('span',c.email||c.user||c.id||'Без имени'));if(v.settings?.clients)line.append(button('Ссылка',()=>exportInbound({...v,settings:{...v.settings,clients:[c]}})));exp.append(line)}cell.append(exp);detail.append(cell);body.append(detail)}
  });
  table.append(body);list.append(table);
  if(!config.inbounds.length)list.append(create('p','Нет входящих подключений.','muted'));
@@ -367,25 +368,25 @@ async function telemt(){
 
 async function showLinks(v){
  try{
- const st=v.streamSettings||{}, proto=v.protocol, host=location.hostname, net=st.network||'tcp', sec=st.security||'none';
+ const st=v.streamSettings||{}, proto=v.protocol, host=location.hostname, network=st.network||'tcp', net=({raw:'tcp',mkcp:'kcp',websocket:'ws',splithttp:'xhttp'})[network]||network, sec=st.security||'none';
  const q=new URLSearchParams({type:net,security:sec});
  if(net==='ws'){q.set('path',st.wsSettings?.path||'/');if(st.wsSettings?.headers?.Host)q.set('host',st.wsSettings.headers.Host)}
  if(net==='grpc'){q.set('serviceName',st.grpcSettings?.serviceName||'');q.set('mode',st.grpcSettings?.multiMode?'multi':'gun')}
- if(net==='xhttp'){q.set('path',st.xhttpSettings?.path||'/');if(st.xhttpSettings?.host)q.set('host',st.xhttpSettings.host);q.set('mode',st.xhttpSettings?.mode||'auto')}
+ if(net==='xhttp'){const xs=st.xhttpSettings||st.splithttpSettings||{};q.set('path',xs.path||'/');if(xs.host)q.set('host',xs.host);q.set('mode',xs.mode||'auto')}
  if(net==='httpupgrade'){q.set('path',st.httpupgradeSettings?.path||'/');if(st.httpupgradeSettings?.host)q.set('host',st.httpupgradeSettings.host)}
- if(net==='kcp'){q.set('headerType',st.kcpSettings?.header?.type||'none');if(st.kcpSettings?.seed)q.set('seed',st.kcpSettings.seed)}
- if(sec==='tls'){q.set('sni',st.tlsSettings?.serverName||host);if(st.tlsSettings?.alpn?.length)q.set('alpn',st.tlsSettings.alpn.join(','));q.set('fp','chrome')}
+ if(net==='kcp')q.set('headerType','none'); // Xray 26.11.9 ignores legacy KCP header and seed.
+ if(sec==='tls'){q.set('sni',st.tlsSettings?.serverName||host);if(st.tlsSettings?.alpn?.length)q.set('alpn',st.tlsSettings.alpn.join(','));if(net!=='kcp')q.set('fp','chrome')}
  if(sec==='reality'){const r=st.realitySettings||{};const keys=await request('reality/public','POST',{privateKey:r.privateKey});q.set('pbk',keys.publicKey);q.set('sni',r.serverNames?.[0]||'');q.set('sid',r.shortIds?.[0]||'');q.set('fp','chrome')}
  const b64=x=>btoa(String.fromCharCode(...new TextEncoder().encode(x)));
  const links=[];
  for(const c of v.settings?.clients||[]){
  const name=encodeURIComponent(c.email||v.tag||proto);
  if(proto==='vless'||proto==='trojan'){const p=new URLSearchParams(q);if(proto==='vless'){p.set('encryption','none');if(c.flow)p.set('flow',c.flow)}links.push(proto+'://'+encodeURIComponent(proto==='vless'?c.id:c.password)+'@'+host+':'+v.port+'?'+p+'#'+name)}
- if(proto==='vmess'&&sec!=='reality')links.push('vmess://'+b64(JSON.stringify({v:'2',ps:c.email||v.tag,add:host,port:String(v.port),id:c.id,aid:'0',scy:'auto',net,type:st.kcpSettings?.header?.type||'none',host:q.get('host')||'',path:q.get('path')||q.get('serviceName')||q.get('seed')||'',tls:sec==='tls'?'tls':'',sni:q.get('sni')||''})));
+ if(proto==='vmess'&&sec!=='reality')links.push('vmess://'+b64(JSON.stringify({v:'2',ps:c.email||v.tag,add:host,port:String(v.port),id:c.id,aid:'0',scy:'auto',net,type:'none',host:q.get('host')||'',path:q.get('path')||q.get('serviceName')||q.get('seed')||'',tls:sec==='tls'?'tls':'',sni:q.get('sni')||''})));
  }
  if(proto==='shadowsocks')links.push('ss://'+b64(v.settings.method+':'+v.settings.password).replace(/=+$/,'').replace(/\+/g,'-').replace(/\//g,'_')+'@'+host+':'+v.port+'#'+encodeURIComponent(v.tag||proto));
  if(!links.length)throw Error('Для этого подключения нет поддерживаемых ссылок.');
- const box=create('section',undefined,'box');box.append(create('h2','Ссылки подключения'),create('p','Адрес: '+host+'. Убедитесь, что черновик применён и порт доступен.','muted'));
+ const box=create('section',undefined,'box');box.append(create('h2','Ссылки подключения'),create('p','Адрес: '+host+'. Ссылка сформирована из сохранённой конфигурации; доступность туннеля ещё нужно проверить.','muted'));if(net==='kcp')box.append(create('p','mKCP требует открытого UDP-порта и совместимого клиента. TLS поверх mKCP поддерживается не всеми приложениями.','notice'));
  for(const link of links){const input=create('textarea',undefined,'link');input.value=link;input.readOnly=true;const qr=create('img',undefined,'qr-code');qr.alt='QR-код подключения';qr.hidden=true;box.append(input,button('Копировать',()=>navigator.clipboard.writeText(link).catch(e=>flash(e.message,true))),button('QR-код',async()=>{if(!qr.hidden){qr.hidden=true;return}const result=await act(()=>request('qr','POST',{value:link}));if(result){qr.src=result.image;qr.hidden=false}}),qr)}
  box.append(button('Закрыть',()=>box.remove()));$('view').append(box);box.scrollIntoView();
  }catch(e){flash(e.message,true)}
