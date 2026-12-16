@@ -94,12 +94,41 @@ async function inbounds(){
  const networkFields=create('div',undefined,'grid2');networkBox.append(networkFields);
  const tlsBox=create('fieldset');tlsBox.append(create('legend','Безопасность'));form.append(tlsBox);
  const sec=field(tlsBox,'Режим',stream.security||'none',['none','tls','reality']);
+ const compatibilityNote=create('p','','muted');tlsBox.append(compatibilityNote);
  const securityFields=create('div',undefined,'grid2');tlsBox.append(securityFields);
  let protocolDrafts={}, networkDrafts={},securityDrafts={};
  let readProtocol=()=>({}),readNetwork=()=>({}),readSecurity=()=>({});
- let lastProto=proto.value,lastNet=net.value,lastSec=sec.value;
+ let lastProto=proto.value,lastNet=net.value,lastSec=sec.value,preferredSecurity=sec.value;
+ let flowControls=[];
+ const supportedReality=new Set(['tcp','raw','grpc','xhttp','splithttp']);
+ const rawNetwork=()=>['tcp','raw'].includes(net.value);
+ const visionAllowed=()=>rawNetwork()&&['tls','reality'].includes(sec.value);
+ function refreshFlows(){
+ for(const {input,record} of flowControls){
+ const existing=record.flow||'';
+ input.replaceChildren();
+ const empty=create('option','Без Flow');empty.value='';input.append(empty);
+ if(visionAllowed()||existing==='xtls-rprx-vision'){
+ const vision=create('option','xtls-rprx-vision');vision.value='xtls-rprx-vision';vision.disabled=!visionAllowed();input.append(vision);
+ }
+ if(existing&&!['','xtls-rprx-vision'].includes(existing)){const o=create('option',existing);o.value=existing;input.append(o)}
+ input.value=existing;
+ }
+ }
+ function updateSecurityChoices(){
+ const modes=['none','tls',...(supportedReality.has(net.value)?['reality']:[])];
+ const desired=preferredSecurity;
+ const valid=modes.includes(desired);
+ sec.replaceChildren();
+ if(!valid){const o=create('option','Выберите допустимый режим');o.value='';sec.append(o)}
+ for(const value of modes){const o=create('option',value==='none'?'none — без транспортного шифрования':value==='tls'?'TLS':'REALITY');o.value=value;sec.append(o)}
+ sec.value=valid?desired:'';
+ const note=supportedReality.has(net.value)?'REALITY поддерживается этим транспортом.':'REALITY для этого транспорта не поддерживается ядром.';
+ compatibilityNote.textContent=note+(['kcp','mkcp'].includes(net.value)?' mKCP использует UDP; Xray поддерживает TLS, но поддержка зависит от клиентского приложения.':'')+(!valid?' Выберите режим вручную; защита не будет автоматически отключена.':'')+(!visionAllowed()?' Vision в визуальном редакторе доступен только на TCP/RAW с TLS или REALITY.':'');
+ lastSec=sec.value;
+ }
  function renderProtocol(){
- clientBox.replaceChildren();const p=proto.value;
+ clientBox.replaceChildren();flowControls=[];const p=proto.value;
  const original=protocolDrafts[p]||(old.protocol===p?clone(settings):{});
  const grid=create('div',undefined,'grid2');clientBox.append(grid);
  if(p==='shadowsocks'){
@@ -117,10 +146,11 @@ async function inbounds(){
  }
  const accounts=['socks','http'].includes(p), key=accounts?'accounts':'clients';
  const records=clone(original[key]||[]);
+ if(p==='vless'&&original.flow)for(const record of records)record.flow=record.flow||original.flow;
  if(!records.length&&!accounts)records.push(p==='trojan'?{password:hexSecret()}:{id:crypto.randomUUID()});
  const rows=create('div');clientBox.append(rows);
  function drawClients(){
- rows.replaceChildren();
+ rows.replaceChildren();flowControls=[];
  records.forEach((c,j)=>{
  const row=create('div',undefined,'client-edit'),g=create('div',undefined,'grid2');
  if(accounts){
@@ -131,27 +161,31 @@ async function inbounds(){
  const email=field(g,'Метка',c.email||'');email.oninput=()=>c.email=email.value;
  const k=p==='trojan'?'password':'id',value=field(g,k==='id'?'UUID':'Пароль',c[k]||'');value.oninput=()=>c[k]=value.value;
  g.append(button('Генерировать',()=>{value.value=k==='id'?crypto.randomUUID():hexSecret();c[k]=value.value}));
- if(p==='vless'){const flow=field(g,'Flow',c.flow||'',['','xtls-rprx-vision']);flow.onchange=()=>c.flow=flow.value}
+ if(p==='vless'){const flow=field(g,'Flow',c.flow||'',['','xtls-rprx-vision']);flowControls.push({input:flow,record:c});flow.onchange=()=>{c.flow=flow.value;refreshFlows()}}
  }
  row.append(g,button('Удалить клиента',()=>{records.splice(j,1);drawClients()},'danger'));rows.append(row)
- });
+ });refreshFlows();
  }
  drawClients();clientBox.append(button('+ Клиент',()=>{records.push(accounts?{user:'user'+(records.length+1),pass:hexSecret()}:p==='trojan'?{password:hexSecret()}:{id:crypto.randomUUID()});drawClients()}));
- readProtocol=()=>{const out={...original,[key]:clone(records)};if(p==='vless')out.decryption='none';if(p==='socks')out.auth=records.length?'password':'noauth';return out};
+ readProtocol=()=>{const out={...original,[key]:clone(records)};if(p==='vless'){out.decryption=original.decryption??'none';if(original.flow)delete out.flow;}if(p==='socks')out.auth=records.length?'password':'noauth';return out};
  }
- const transportKeys={tcp:'tcpSettings',raw:'rawSettings',kcp:'kcpSettings',ws:'wsSettings',grpc:'grpcSettings',httpupgrade:'httpupgradeSettings',xhttp:'xhttpSettings'};
+ const transportKeys={tcp:'tcpSettings',raw:'rawSettings',kcp:'kcpSettings',mkcp:'kcpSettings',ws:'wsSettings',websocket:'wsSettings',grpc:'grpcSettings',httpupgrade:'httpupgradeSettings',xhttp:'xhttpSettings',splithttp:'xhttpSettings'};
  function renderNetwork(){
- networkFields.replaceChildren();const n=net.value,k=transportKeys[n],base=networkDrafts[n]||clone(stream[k]||{});
- if(n==='kcp'){
- const nums={};for(const [key,label,def] of [['mtu','MTU',1350],['tti','TTI',50],['uplinkCapacity','Uplink',5],['downlinkCapacity','Downlink',20],['readBufferSize','Буфер чтения',2],['writeBufferSize','Буфер записи',2]])nums[key]=field(networkFields,label,base[key]??def,null,'number');
- const seed=field(networkFields,'Seed',base.seed||''),head=field(networkFields,'Header',base.header?.type||'none',['none','srtp','utp','wechat-video','dtls','wireguard']),congestion=field(networkFields,'Congestion',String(base.congestion??false),['false','true']);
- readNetwork=()=>({...base,...Object.fromEntries(Object.entries(nums).map(([k,v])=>[k,Number(v.value)])),seed:seed.value,header:{...base.header,type:head.value},congestion:congestion.value==='true'});return
+ networkFields.replaceChildren();const n=net.value,k=transportKeys[n],base=networkDrafts[n]||clone(stream[k]||(n==='raw'?stream.tcpSettings:n==='tcp'?stream.rawSettings:n==='splithttp'||n==='xhttp'?stream.splitHttpSettings||stream.splithttpSettings:null)||{});
+ if(n==='kcp'||n==='mkcp'){
+ const nums={};
+ for(const [key,label,def,min,max] of [['mtu','MTU',1350,21,65507],['tti','TTI',50,10,1000],['uplinkCapacity','Uplink',5,1,100000],['downlinkCapacity','Downlink',20,1,100000],['cwndMultiplier','Cwnd multiplier',1,1,1000],['maxSendingWindow','Max sending window (байты)',2097152,21,4294967295]]){
+ const input=field(networkFields,label,base[key]??def,null,'number');input.min=min;input.max=max;input.step=1;nums[key]=input;
+ }
+ networkFields.append(create('p','mKCP: UDP. Поля Seed, Header и старые буферы в Xray 26.11.9 не используются ядром; существующие значения сохранены в JSON.','muted'));
+ readNetwork=()=>({...base,...Object.fromEntries(Object.entries(nums).map(([k,v])=>[k,Number(v.value)]))});
+ return
  }
  if(n==='grpc'){const service=field(networkFields,'Service name',base.serviceName||''),multi=field(networkFields,'Multi mode',String(base.multiMode??false),['false','true']);readNetwork=()=>({...base,serviceName:service.value,multiMode:multi.value==='true'});return}
- if(['ws','httpupgrade','xhttp'].includes(n)){
+ if(['ws','websocket','httpupgrade','xhttp','splithttp'].includes(n)){
  const path=field(networkFields,'Path',base.path||'/'),host=field(networkFields,'Host',base.host||base.headers?.Host||'');
- const mode=n==='xhttp'?field(networkFields,'Mode',base.mode||'auto',['auto','packet-up','stream-up','stream-one']):null;
- readNetwork=()=>{const out={...base,path:path.value};if(n==='ws'){out.headers={...base.headers};if(host.value)out.headers.Host=host.value;else delete out.headers.Host}else out.host=host.value;if(mode)out.mode=mode.value;return out};return
+ const mode=['xhttp','splithttp'].includes(n)?field(networkFields,'Mode',base.mode||'auto',['auto','packet-up','stream-up','stream-one']):null;
+ readNetwork=()=>{const out={...base,path:path.value};if(n==='ws'||n==='websocket'){out.headers={...base.headers};if(host.value)out.headers.Host=host.value;else delete out.headers.Host}else out.host=host.value;if(mode)out.mode=mode.value;return out};return
  }
  networkFields.append(create('p',n==='tcp'||n==='raw'?'Обычное TCP-подключение. Дополнительные заголовки доступны в JSON.':'Дополнительные настройки сохранены из JSON.','muted'));readNetwork=()=>base;
  }
@@ -166,29 +200,121 @@ async function inbounds(){
  readSecurity=()=>({...base,serverName:domain.value,alpn:alpn.value.split(',').map(x=>x.trim()).filter(Boolean),certificates:[{...base.certificates?.[0],certificateFile:cert.value,keyFile:key.value},...(base.certificates||[]).slice(1)]});return
  }
  if(mode==='reality'){
- const target=field(securityFields,'Target',base.target||base.dest||''),sni=field(securityFields,'Server names',(base.serverNames||[]).join(',')),privateKey=field(securityFields,'Private key',base.privateKey||''),short=field(securityFields,'Short IDs',(base.shortIds||[]).join(','));
- securityFields.append(button('Подобрать цель и создать ключи',async()=>{const result=await act(()=>request('reality/generate','POST',{}));if(result){target.value=result.target;sni.value=result.serverName;privateKey.value=result.privateKey;short.value=result.shortId}}));
- readSecurity=()=>{const out={...base,target:target.value,serverNames:sni.value.split(',').map(x=>x.trim()).filter(Boolean),privateKey:privateKey.value,shortIds:short.value.split(',').map(x=>x.trim())};delete out.dest;return out};return
+ const helper=create('fieldset',undefined,'reality-assistant');
+ helper.append(create('legend','Подбор и проверка TLS-цели'));
+ helper.append(create('p','Автоподбор проверяет 15 сайтов с VPS. Можно проверить собственный HTTPS-сайт или выбрать конкретный успешный результат. Проверяются DNS, сертификат, TLS 1.3 и h2. Это не тест готового туннеля.','muted'));
+ const helperGrid=create('div',undefined,'grid2');helper.append(helperGrid);
+ const custom=field(helperGrid,'Свой HTTPS-сайт',base.serverNames?.[0]||'');
+ custom.placeholder='example.com или https://example.com/';
+ const resultsBox=create('div',undefined,'reality-results');
+ const scanStatus=create('p','Цели ещё не проверялись.','muted');
+ const target=field(securityFields,'Target',base.target||base.dest||''),sni=field(securityFields,'Server names',(base.serverNames||[]).join(','));
+ const privateKey=field(securityFields,'Private key',base.privateKey||''),publicKey=field(securityFields,'Public key',''),short=field(securityFields,'Short IDs',(base.shortIds||[]).join(','));
+ publicKey.readOnly=true;publicKey.placeholder='Получить из приватного ключа';
+ function invalidatePublic(){publicKey.value=''}
+ privateKey.oninput=invalidatePublic;
+ let checkedTarget='';
+ for(const input of [target,sni])input.addEventListener('input',()=>{if(checkedTarget){scanStatus.textContent='Цель или SNI изменены вручную после проверки.';checkedTarget=''}});
+ async function obtainKeys(rotate=false){
+ if(privateKey.value.trim()&&!rotate){
+ const result=await request('reality/public','POST',{privateKey:privateKey.value.trim()});
+ return {privateKey:privateKey.value.trim(),publicKey:result.publicKey,shortId:short.value||hexSecret().slice(0,16)};
+ }
+ return request('reality/keypair','POST',{});
+ }
+ function setKeys(keys,rotate=false){
+ privateKey.value=keys.privateKey;publicKey.value=keys.publicKey;
+ if(rotate||!short.value.trim())short.value=keys.shortId;
+ }
+ async function useCandidate(candidate){
+ if(!candidate?.ok||!helper.isConnected)return;
+ const keys=await act(()=>obtainKeys(),'Ключи готовы');
+ if(!keys||!helper.isConnected)return;
+ target.value=candidate.target;sni.value=candidate.serverName;setKeys(keys);
+ checkedTarget=candidate.host;
+ scanStatus.textContent='Выбрано: '+candidate.host+' · TLS 1.3 / h2 · '+candidate.latencyMs+' мс. Существующие ключи сохранены, если были заданы.';
+ }
+ function drawResults(items){
+ resultsBox.replaceChildren();
+ const table=create('table',undefined,'inbound-table');
+ const head=create('tr');for(const label of ['Сайт','Проверка','Время','Действие'])head.append(create('th',label));table.append(head);
+ for(const item of items){
+ const row=create('tr');row.append(create('td',item.host),create('td',(item.ok?'OK: ':'Ошибка: ')+item.reason),create('td',item.latencyMs+' мс'));
+ const actions=create('td');if(item.ok)actions.append(button('Выбрать',()=>useCandidate(item)));row.append(actions);table.append(row)
+ }
+ resultsBox.append(table);
+ }
+ async function scan(mode){
+ if(busy)return;
+ scanStatus.textContent='Проверяем TLS-цели с VPS…';
+ const result=await act(()=>request('reality/scan','POST',mode==='custom'?{mode,host:custom.value}:{mode}));
+ if(!helper.isConnected)return;
+ if(!result){scanStatus.textContent='Проверка не выполнена. См. сообщение об ошибке.';return}
+ drawResults(result.results);
+ scanStatus.textContent=result.message;
+ if(result.selected)await useCandidate(result.selected);
+ else scanStatus.textContent='Подходящая цель не найдена. Текущие параметры не изменены.';
+ }
+ const controls=create('div',undefined,'toolbar');
+ controls.append(button('Автоподбор (15 сайтов)',()=>scan('auto'),'primary'),button('Проверить свой сайт',()=>scan('custom')));
+ helper.append(controls,scanStatus,resultsBox);
+ securityFields.prepend(helper);
+ const keyControls=create('div',undefined,'toolbar');
+ keyControls.append(button('Получить публичный ключ',async()=>{
+ if(!privateKey.value.trim()){flash('Сначала создайте ключи.',true);return}
+ const keys=await act(()=>obtainKeys(),'Публичный ключ получен');if(keys&&helper.isConnected)publicKey.value=keys.publicKey;
+ }),button('Новая пара ключей',async()=>{
+ if(privateKey.value&&!confirm('Заменить ключи REALITY? Старые ссылки перестанут работать после применения.'))return;
+ const keys=await act(()=>obtainKeys(true),'Новая пара создана');if(keys&&helper.isConnected)setKeys(keys,true);
+ }),button('Новый Short ID',()=>{
+ if(short.value&&!confirm('Заменить Short ID? Старые ссылки могут перестать работать.'))return;
+ short.value=hexSecret().slice(0,16);
+ }));
+ securityFields.append(keyControls);
+ readSecurity=()=>{const out={...base,target:target.value.trim(),serverNames:sni.value.split(',').map(x=>x.trim()).filter(Boolean),privateKey:privateKey.value.trim(),shortIds:short.value.split(',').map(x=>x.trim())};delete out.dest;return out};return
  }
  readSecurity=()=>({});
  }
  proto.onchange=()=>{protocolDrafts[lastProto]=readProtocol();lastProto=proto.value;renderProtocol()};
- net.onchange=()=>{networkDrafts[lastNet]=readNetwork();lastNet=net.value;renderNetwork()};
- sec.onchange=()=>{securityDrafts[lastSec]=readSecurity();lastSec=sec.value;renderSecurity()};
- renderProtocol();renderNetwork();renderSecurity();
+ net.onchange=()=>{
+ networkDrafts[lastNet]=readNetwork();if(lastSec)securityDrafts[lastSec]=readSecurity();
+ lastNet=net.value;renderNetwork();updateSecurityChoices();renderSecurity();refreshFlows();
+ };
+ sec.onchange=()=>{
+ if(lastSec)securityDrafts[lastSec]=readSecurity();
+ preferredSecurity=sec.value;updateSecurityChoices();renderSecurity();refreshFlows();
+ };
+ updateSecurityChoices();renderProtocol();renderNetwork();renderSecurity();refreshFlows();
  const finish=()=>{editing=false;form.hidden=true};
  const footer=create('div',undefined,'toolbar');
  footer.append(button('Сохранить в черновик',()=>{
  try{
  const number=Number(port.value);if(!Number.isInteger(number)||number<1||number>65535)throw Error('Порт должен быть от 1 до 65535');
  if(!tag.value.trim()||config.inbounds.some((v,j)=>j!==i&&v.tag===tag.value))throw Error('Название должно быть уникальным');
+ if(!sec.value)throw Error('Выберите совместимый режим безопасности');
+ if(sec.value==='reality'&&!supportedReality.has(net.value))throw Error('REALITY не поддерживается выбранным транспортом');
+ const protocolSettings=readProtocol();
+ if(proto.value==='vless'&&!visionAllowed()&&protocolSettings.clients?.some(c=>c.flow==='xtls-rprx-vision'))throw Error('Для выбранного транспорта/защиты уберите Vision Flow у клиентов или выберите TCP/RAW с TLS/REALITY');
+ const networkSettings=readNetwork();
+ if(['kcp','mkcp'].includes(net.value)){
+ const ranges={mtu:[21,65507],tti:[10,1000],uplinkCapacity:[1,100000],downlinkCapacity:[1,100000],cwndMultiplier:[1,1000],maxSendingWindow:[21,4294967295]};
+ for(const [name,[min,max]] of Object.entries(ranges)){const val=networkSettings[name];if(!Number.isInteger(val)||val<min||val>max)throw Error('mKCP: '+name+' вне диапазона '+min+'–'+max)}
+ if(networkSettings.maxSendingWindow<networkSettings.mtu)throw Error('mKCP: окно отправки должно быть не меньше MTU');
+ }
+ const securitySettings=readSecurity();
+ if(sec.value==='reality'){
+ if(!securitySettings.target||!securitySettings.serverNames.length)throw Error('Укажите Target и SNI либо воспользуйтесь подбором цели');
+ if(!/^[A-Za-z0-9_-]{43}$/.test(securitySettings.privateKey))throw Error('Создайте корректный private key REALITY');
+ if(!securitySettings.shortIds.length||securitySettings.shortIds.some(id=>!/^(?:[0-9a-f]{2}){0,8}$/i.test(id)))throw Error('Short ID: от 0 до 16 hex-символов, чётное количество');
+ }
+ if(sec.value==='tls'&&securitySettings.certificates?.some(c=>!c.certificateFile||!c.keyFile)&&!securitySettings.certificates?.some(c=>Array.isArray(c.certificate)&&Array.isArray(c.key)))throw Error('Выберите сертификат и ключ TLS');
  const ss={...stream,network:net.value,security:sec.value};
- for(const k of Object.values(transportKeys))delete ss[k];
+ for(const k of Object.values(transportKeys))delete ss[k];delete ss.splitHttpSettings;delete ss.splithttpSettings;
  delete ss.tlsSettings;delete ss.realitySettings;
- if(transportKeys[net.value])ss[transportKeys[net.value]]=readNetwork();
+ if(transportKeys[net.value])ss[transportKeys[net.value]]=networkSettings;
  else if(net.value===stream.network)Object.assign(ss,stream,{security:sec.value});
- if(sec.value!=='none')ss[sec.value+'Settings']=readSecurity();
- const item={...old,tag:tag.value,port:number,listen:listen.value,protocol:proto.value,settings:readProtocol(),streamSettings:ss};
+ if(sec.value!=='none')ss[sec.value+'Settings']=securitySettings;
+ const item={...old,tag:tag.value,port:number,listen:listen.value,protocol:proto.value,settings:protocolSettings,streamSettings:ss};
  if(i<0)config.inbounds.push(item);else config.inbounds[i]=item;
  dirty=true;finish();draw();flash('Черновик сохранён. Нажмите «Применить».');
  }catch(e){flash(e.message,true)}
