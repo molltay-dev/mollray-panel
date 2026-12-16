@@ -17,7 +17,7 @@ async function waitFor(fn){
  for(let i=0;i<100;i++){const value=fn();if(value)return value;await sleep(10)}
  throw Error('UI timeout');
 }
-async function setup(input=config, responses={}){
+async function setup(input=config, responses={}, startPage='Подключения'){
  const dom=new JSDOM(html,{url:'https://panel.example.com:52791/a/b/',runScripts:'outside-only'});
  const w=dom.window, d=w.document, calls=[];
  w.confirm=()=>true;
@@ -37,8 +37,8 @@ async function setup(input=config, responses={}){
  const field=label=>Array.from(d.querySelectorAll('label')).find(e=>e.querySelector('span')?.textContent===label)?.querySelector('input,select');
  const change=(input,value)=>{input.value=value;input.dispatchEvent(new w.Event('change',{bubbles:true}))};
  await waitFor(()=>button('Подключения'));
- button('Подключения').click();
- await waitFor(()=>button('Правка'));
+ if(startPage!=='Обзор')button(startPage).click();
+ if(startPage==='Подключения')await waitFor(()=>button('Правка'));
  return {dom,w,d,calls,button,field,change};
 }
 test('inbound forms render only relevant options and retain untouched fields',async()=>{
@@ -181,5 +181,49 @@ test('failed custom scan leaves existing target and keys unchanged',async()=>{
  assert.equal(field('Target').value,'old.com:443');
  assert.equal(field('Private key').value,'C'.repeat(43));
  assert.equal(calls.some(c=>c.url==='api/reality/keypair'),false);
+ }finally{dom.window.close()}
+});
+
+const subscriptionInfo={ok:true,domain:'panel.example.com',inbounds:[{tag:'test',protocol:'vless',port:8443,network:'tcp',security:'reality'}],subscriptions:[]};
+test('subscription form sends selected inbound and custom path, not client secrets',async()=>{
+ const saved={...subscriptionInfo,subscriptions:[{id:'one',uuid:'new-uuid',name:'Test',path:'/custom/abcdefghijklmn',url:'https://panel.example.com/custom/abcdefghijklmn',enabled:true,tags:['test'],count:1,missing:[]}]};
+ const {dom,d,button,field,calls}=await setup(config,{'api/subscriptions':subscriptionInfo,'api/subscription/save':saved},'Подписки');
+ try{
+ await waitFor(()=>button('+ Создать подписку'));button('+ Создать подписку').click();
+ field('Имя').value='Test';field('Публичный путь').value='/custom/abcdefghijklmn';
+ d.querySelector('.subscription-choice input').checked=true;
+ button('Сохранить подписку').click();
+ await waitFor(()=>button('Ссылки'));
+ const call=calls.find(c=>c.url==='api/subscription/save');
+ assert.deepEqual(JSON.parse(call.options.body),{operation:'create',name:'Test',path:'/custom/abcdefghijklmn',enabled:true,tags:['test']});
+ button('Ссылки').click();
+ assert.equal(d.querySelector('textarea.link').value,saved.subscriptions[0].url);
+ }finally{dom.window.close()}
+});
+test('update UI gates installation on CI and sends only exact SHA',async()=>{
+ const sha='a'.repeat(40);
+ const {dom,button,calls}=await setup(config,{'api/update/status':{ok:true,installed:'b'.repeat(40),job:{state:'idle'},active:false},'api/update/check':{ok:true,installed:'b'.repeat(40),latest:sha,ci:'success',installable:true,message:'Test'},'api/update/start':{ok:true,message:'queued'}},'Обновления');
+ try{
+ await waitFor(()=>button('Проверить GitHub'));
+ assert.equal(button('Установить обновление').disabled,true);
+ button('Проверить GitHub').click();
+ await waitFor(()=>!button('Установить обновление').disabled);
+ button('Установить обновление').click();
+ const call=await waitFor(()=>calls.find(c=>c.url==='api/update/start'));
+ assert.deepEqual(JSON.parse(call.options.body),{sha});
+ await waitFor(()=>button('Установить обновление').disabled);
+ }finally{dom.window.close()}
+});
+test('dashboard renders actual server values and a network-only graph',async()=>{
+ const sample={ok:true,timestamp:Date.now(),hostname:'test-host',os:'Ubuntu',kernel:'7.0',architecture:'x86_64',cpuModel:'Test CPU',cores:2,cpuPercent:17.2,load:[0.1,0.2,0.3],memory:{total:1073741824,used:536870912,percent:50,swapUsed:0,swapTotal:0},disk:{total:10737418240,used:1073741824},uptime:3600,defaultInterface:'eth0',network:{eth0:{rxBytes:1000,txBytes:2000,rxBps:1000000,txBps:500000}}};
+ const {dom,d}=await setup(config,{'api/metrics':sample,'api/status':{ok:true,services:{xray:'active'},components:{'mollray-panel':'active','mollray-agent':'active'},site_exists:true,xray_config_exists:true}},'Обзор');
+ try{
+ await waitFor(()=>d.querySelector('#view').textContent.includes('17.2%'));
+ assert.match(d.querySelector('#view').textContent,/test-host/);
+ assert.match(d.querySelector('#view').textContent,/50%/);
+ assert.match(d.querySelector('#view').textContent,/8.00 Мбит/);
+ assert.equal(d.querySelectorAll('#view svg').length,1);
+ assert.ok(d.querySelector('.network-rx'));
+ assert.ok(d.querySelector('.network-tx'));
  }finally{dom.window.close()}
 });

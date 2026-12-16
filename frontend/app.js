@@ -1,7 +1,7 @@
 'use strict';
 let leaveGuard=null;
-const routes={overview:'Обзор',inbounds:'Подключения',telemt:'Telegram Proxy',xray:'Xray JSON',services:'Службы',website:'Сайт Nginx',logs:'Журналы',about:'О проекте'};
-const names={nginx:'Nginx',xray:'Xray Core',telemt:'Telemt'};
+const routes={overview:'Обзор',inbounds:'Подключения',subscriptions:'Подписки',updates:'Обновления',telemt:'Telegram Proxy',xray:'Xray JSON',services:'Службы',website:'Сайт Nginx',logs:'Журналы',about:'О проекте'};
+const names={nginx:'Nginx',xray:'Xray Core',telemt:'Telemt','mollray-panel':'MollRay UI','mollray-agent':'Локальный агент','certbot.timer':'Certbot / таймер'};
 const $=id=>document.getElementById(id);
 const create=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n};
 const button=(label,handler,cls)=>{const n=create('button',label,cls);n.addEventListener('click',handler);return n};
@@ -14,13 +14,103 @@ function loading(){return create('p','Загрузка данных с VPS…','
 function root(){const view=create('div');view.append(loading());$('view').replaceChildren(view);return view}
 function selectPage(next){if(!routes[next])return;if(leaveGuard&&!leaveGuard())return;leaveGuard=null;page=next;clearFlash();render()}
 function navigation(){const nav=$('nav');nav.replaceChildren();for(const [key,label] of Object.entries(routes))nav.append(button(label,()=>selectPage(key),page===key?'active':''))}
-async function overview(){const view=root();try{const state=await request('status');const cards=create('div',undefined,'cards');for(const [name,status] of Object.entries(state.services)){const c=create('article',undefined,'card');c.append(create('span',names[name]||name,'muted'),create('strong',status==='active'?'● Работает':status==='inactive'?'○ Остановлен':status,'value'));cards.append(c)}const box=create('section',undefined,'box');box.append(create('h2','Текущее состояние'),create('p','Это реальные статусы служб на VPS, полученные через локальный агент.','muted'));box.append(create('p','Конфиг Xray: '+(state.xray_config_exists?'найден':'не найден')),create('p','HTML сайта: '+(state.site_exists?'найден':'не найден')));const actions=create('div',undefined,'actions');actions.append(button('Открыть Xray JSON',()=>selectPage('xray'),'primary'),button('Управление службами',()=>selectPage('services')));box.append(actions);view.replaceChildren(cards,box)}catch(error){view.replaceChildren(create('div','Не удалось получить состояние VPS: '+error.message,'notice'))}}
+function bytes(value){
+ if(!Number.isFinite(value))return '—';
+ let i=0,n=value;const units=['Б','КиБ','МиБ','ГиБ','ТиБ'];
+ while(n>=1024&&i<units.length-1){n/=1024;i++}
+ return n.toFixed(i?1:0)+' '+units[i]
+}
+function speed(value){return Number.isFinite(value)?(value*8/1e6).toFixed(2)+' Мбит/с':'—'}
+function uptime(value){if(!Number.isFinite(value))return '—';const m=Math.floor(value/60);return Math.floor(m/1440)+' д '+Math.floor(m%1440/60)+' ч '+m%60+' мин'}
+function svgNode(tag,attrs={},value){
+ const node=document.createElementNS('http://www.w3.org/2000/svg',tag);
+ for(const [key,val] of Object.entries(attrs))node.setAttribute(key,String(val));
+ if(value!==undefined)node.textContent=value;
+ return node
+}
+function drawNetwork(svg,points){
+ svg.replaceChildren();
+ const width=720,height=220,left=66,right=14,top=15,bottom=28,w=width-left-right,h=height-top-bottom;
+ const max=Math.max(1,...points.flatMap(p=>[p.rx,p.tx]).filter(Number.isFinite));
+ const ceiling=Math.max(1,Math.ceil(max*8/1e6))*1e6/8;
+ for(let i=0;i<=4;i++){
+ const y=top+h*i/4;
+ svg.append(svgNode('line',{x1:left,x2:width-right,y1:y,y2:y,class:'network-grid'}));
+ svg.append(svgNode('text',{x:left-7,y:y+4,'text-anchor':'end',class:'network-axis'},(ceiling*(1-i/4)*8/1e6).toFixed(1)));
+ }
+ svg.append(svgNode('text',{x:8,y:12,class:'network-axis'},'Мбит/с'));
+ if(points.length){
+ const end=points.at(-1).time,start=Math.min(points[0].time,end-120000),span=Math.max(1,end-start);
+ const x=t=>left+(t-start)/span*w;
+ for(const [key,cls] of [['rx','network-rx'],['tx','network-tx']]){
+ let path='',started=false;
+ for(const p of points){if(!Number.isFinite(p[key])){started=false;continue}path+=(started?'L':'M')+x(p.time).toFixed(1)+' '+(top+h*(1-p[key]/ceiling)).toFixed(1)+' ';started=true}
+ svg.append(svgNode('path',{d:path,class:cls,fill:'none'}));
+ }
+ svg.append(svgNode('text',{x:left,y:height-6,class:'network-axis'},'−120 с'),svgNode('text',{x:width-right,y:height-6,'text-anchor':'end',class:'network-axis'},'сейчас'));
+ }
+}
+async function overview(){
+ const view=root(),statusBox=create('section',undefined,'box'),hardware=create('section',undefined,'box'),cards=create('div',undefined,'cards'),network=create('section',undefined,'box');
+ const cpu=create('strong','—','value'),ram=create('strong','—','value'),disk=create('strong','—','value');
+ function metricCard(label,value){const c=create('article',undefined,'card');c.append(create('span',label,'muted'),value);return c}
+ cards.append(metricCard('CPU',cpu),metricCard('ОЗУ',ram),metricCard('Диск /',disk));
+ const details=create('dl',undefined,'server-details'),interfaceSelect=create('select'),rates=create('p','Ожидание двух измерений…'),notice=create('p','','muted');
+ const svg=svgNode('svg',{viewBox:'0 0 720 220',role:'img','aria-label':'Скорость входящего и исходящего трафика'});
+ const legend=create('div',undefined,'network-legend');legend.append(create('span','● Входящий','rx-label'),create('span','● Исходящий','tx-label'));
+ hardware.append(create('h2','Характеристики сервера'),details);
+ network.append(create('h2','Сеть · последние 2 минуты'),create('p','Скорость по счётчикам интерфейса Linux; это весь трафик VPS, не только VPN.','muted'),interfaceSelect,rates,legend,svg,notice);
+ statusBox.append(create('h2','Компоненты MollRay'),loading());
+ view.replaceChildren(cards,hardware,network,statusBox);
+ let points=[],selected='',lastStatus=0,stopped=false;
+ function reset(){points=[];drawNetwork(svg,points)}
+ interfaceSelect.onchange=()=>{selected=interfaceSelect.value;reset()};
+ async function refreshStatus(){
+ try{
+ const state=await request('status');if(!view.isConnected)return;
+ const table=create('div',undefined,'component-list');
+ for(const [name,value] of Object.entries({...state.services,...state.components})){
+ const row=create('div',undefined,'row');row.append(create('strong',names[name]||name),create('span',value==='active'?'Работает':value==='inactive'?'Остановлен':value,value==='active'?'pill up':'pill down'));table.append(row)
+ }
+ statusBox.replaceChildren(create('h2','Компоненты MollRay'),table,create('p','Xray config: '+(state.xray_config_exists?'найден':'нет')+' · HTML: '+(state.site_exists?'найден':'нет'),'muted'));
+ }catch(e){if(view.isConnected)statusBox.replaceChildren(create('h2','Компоненты MollRay'),create('p','Агент недоступен: '+e.message,'notice'))}
+ }
+ async function tick(){
+ if(!view.isConnected||stopped)return;
+ if(Date.now()-lastStatus>10000){lastStatus=Date.now();refreshStatus()}
+ try{
+ const m=await request('metrics');if(!view.isConnected||stopped)return;
+ if(!m.memory||!m.disk||!m.network)throw Error('Метрики недоступны');
+ cpu.textContent=m.cpuPercent===null?'Измерение…':m.cpuPercent+'%';
+ ram.textContent=m.memory.percent+'% · '+bytes(m.memory.used)+' / '+bytes(m.memory.total);
+ disk.textContent=bytes(m.disk.used)+' / '+bytes(m.disk.total);
+ details.replaceChildren();
+ for(const [k,v] of [['Хост',m.hostname],['ОС',m.os],['Ядро',m.kernel],['Архитектура',m.architecture],['Процессор',m.cpuModel],['Логические CPU',m.cores],['Load average',m.load.map(x=>x.toFixed(2)).join(' / ')],['Uptime',uptime(m.uptime)],['Swap',bytes(m.memory.swapUsed)+' / '+bytes(m.memory.swapTotal)]]){
+ details.append(create('dt',k),create('dd',String(v??'—')))
+ }
+ const available=Object.keys(m.network);
+ if(!selected||!available.includes(selected)){selected=m.defaultInterface||available[0]||'';reset()}
+ if(Array.from(interfaceSelect.options,o=>o.value).join('|')!==available.join('|')){
+ interfaceSelect.replaceChildren();for(const name of available){const option=create('option',name);option.value=name;interfaceSelect.append(option)}
+ }
+ interfaceSelect.value=selected;
+ const net=m.network[selected];
+ if(net){
+ points.push({time:m.timestamp,rx:net.rxBps,tx:net.txBps});points=points.filter(p=>p.time>=m.timestamp-120000).slice(-61);
+ rates.textContent='↓ '+speed(net.rxBps)+'    ↑ '+speed(net.txBps)+' · Всего ↓ '+bytes(net.rxBytes)+' / ↑ '+bytes(net.txBytes);
+ drawNetwork(svg,points);notice.textContent='Обновление каждые 2 секунды. История хранится только до закрытия страницы.';
+ }else{rates.textContent='Нет доступных интерфейсов';reset()}
+ }catch(e){if(view.isConnected)notice.textContent='Метрики: '+e.message}
+ if(view.isConnected&&!stopped)setTimeout(tick,2000)
+ }
+ await tick();
+}
 async function xray(){const view=root();try{const data=await request('xray');const box=create('section',undefined,'box');box.append(create('div','Xray Core / конфигурация','tag'),create('h2','Редактор config.json'),create('p','Изменения сохраняются на VPS только после проверки ядром. Перед записью создаётся резервная копия, при ошибке запуска выполняется откат.','muted'));let revision=data.revision;const editor=create('textarea',undefined,'editor');editor.value=data.content;editor.spellcheck=false;editor.setAttribute('aria-label','Xray config.json');const controls=create('div',undefined,'toolbar');const output=create('div','Правки пока не применены.','log');output.setAttribute('aria-live','polite');const test=button('✓ Проверить конфиг',async()=>{const result=await act(()=>request('xray/validate','POST',{content:editor.value}));if(result)output.textContent=result.message||'Xray: конфигурация корректна.'});const apply=button('Применить и перезапустить',async()=>{if(!confirm('Применить изменённый Xray JSON и перезапустить Xray? Активные соединения могут оборваться.'))return;const result=await act(()=>request('xray/apply','POST',{content:editor.value,revision}));if(result){revision=result.revision;output.textContent=result.message}},'primary');controls.append(test,apply);box.append(editor,controls,output);view.replaceChildren(box)}catch(error){view.replaceChildren(create('div',error.message,'notice'))}}
 async function services(){const view=root();try{const data=await request('status');const box=create('section',undefined,'box');box.append(create('h2','Управление службами'),create('p','Разрешены только Nginx, Xray и Telemt. Для Nginx доступна исключительно безопасная перезагрузка после nginx -t.','muted'));for(const [name,status] of Object.entries(data.services)){const row=create('div',undefined,'row');row.append(create('strong',names[name]||name),create('span',status,status==='active'?'pill up':'pill down'));const actions=create('div',undefined,'actions');const cmds=name==='nginx'?['reload']:['start','restart','stop'];for(const cmd of cmds){const labels={start:'Запустить',restart:'Перезапустить',stop:'Остановить',reload:'Проверить и перечитать'};actions.append(button(labels[cmd],async()=>{if(!confirm(labels[cmd]+' '+(names[name]||name)+'?'))return;const result=await act(()=>request('service','POST',{name,operation:cmd}));if(result)services()},cmd==='stop'?'danger':''))}row.append(actions);box.append(row)}view.replaceChildren(box)}catch(error){view.replaceChildren(create('div',error.message,'notice'))}}
 async function website(){const view=root();try{const data=await request('site');const box=create('section',undefined,'box');box.append(create('div','Nginx / статический сайт','tag'),create('h2','Редактор index.html'),create('p','Редактируется только /var/www/mollray/index.html. Системная конфигурация Nginx из браузера пока недоступна.','muted'));const editor=create('textarea',undefined,'editor');editor.value=data.content;editor.spellcheck=false;const controls=create('div',undefined,'toolbar');controls.append(button('Проверить Nginx',()=>act(()=>request('nginx/test','POST',{}))),button('Сохранить HTML',async()=>{if(!confirm('Перезаписать HTML сайта на VPS?'))return;await act(()=>request('site/save','POST',{content:editor.value}))},'primary'));box.append(editor,controls);view.replaceChildren(box)}catch(error){view.replaceChildren(create('div',error.message,'notice'))}}
 async function logs(){const view=root();const box=create('section',undefined,'box');const controls=create('div',undefined,'toolbar');const select=create('select');for(const s of ['nginx','xray','telemt','mollray-panel','mollray-agent']){const opt=create('option',s);opt.value=s;select.append(opt)}const output=create('pre','', 'log');const refresh=async()=>{output.textContent='Получение журнала…';try{const result=await request('logs?service='+encodeURIComponent(select.value));output.textContent=result.content||'Журнал пуст.'}catch(error){output.textContent=error.message}};controls.append(select,button('↻ Обновить журнал',refresh));select.onchange=refresh;box.append(create('h2','Журналы сервисов'),create('p','Последние 75 строк. Секреты могут встречаться в журналах сторонних сервисов — не публикуйте их.','muted'),controls,output);view.replaceChildren(box);await refresh()}
-function about(){const view=$('view');const box=create('section',undefined,'box');box.append(create('h2','Developer MVP'),create('p','Этот выпуск обеспечивает реальные статусы, управление разрешёнными службами, редактирование Xray JSON и HTML сайта, диагностику Nginx и просмотр журналов.','muted'),create('p','Пока не реализованы: автоматическая генерация VLESS/REALITY, WireGuard/AmneziaWG, DNS, маршрутизация, подписки, мультихопы и multi-VPS. Все будущие функции появятся поэтапно.','muted'),create('p','Безопасность: веб-процесс работает без root, операции выполняет ограниченный агент через локальный Unix-сокет. Панель доступна только после входа.','muted'));view.replaceChildren(box)}
-async function render(){navigation();$('title').textContent=routes[page];const current=page;switch(current){case 'overview':return overview();case 'inbounds':return inbounds();case 'telemt':return telemt();case 'xray':return xray();case 'services':return services();case 'website':return website();case 'logs':return logs();default:return about()}}
+function about(){const view=$('view');const box=create('section',undefined,'box');box.append(create('h2','Developer MVP'),create('p','Этот выпуск обеспечивает реальные статусы, управление разрешёнными службами, редактирование Xray JSON и HTML сайта, диагностику Nginx и просмотр журналов.','muted'),create('p','Developer v0.5: подписки, мастер REALITY, метрики сервера и обновления панели. WireGuard/AmneziaWG, DNS, маршрутизация, мультихопы и multi-VPS пока не реализованы.','muted'),create('p','Безопасность: веб-процесс работает без root, операции выполняет ограниченный агент через локальный Unix-сокет. Панель доступна только после входа.','muted'));view.replaceChildren(box)}
+async function render(){navigation();$('title').textContent=routes[page];const current=page;switch(current){case 'overview':return overview();case 'inbounds':return inbounds();case 'subscriptions':return subscriptionPage();case 'updates':return updatePage();case 'telemt':return telemt();case 'xray':return xray();case 'services':return services();case 'website':return website();case 'logs':return logs();default:return about()}}
 $('refresh').onclick=()=>{if(leaveGuard&&!leaveGuard())return;leaveGuard=null;render()};(async()=>{try{const res=await request('session');csrf=res.csrf;await render()}catch(error){flash(error.message,true)}})();
 
 function field(parent,label,value='',options=null,type='text'){
@@ -29,6 +119,114 @@ function field(parent,label,value='',options=null,type='text'){
  input.value=value;wrap.append(input);parent.append(wrap);return input;
 }
 function hexSecret(){return Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('')}
+async function subscriptionPage(){
+ const view=root();
+ try{
+ let data=await request('subscriptions');
+ if(!view.isConnected)return;
+ const box=create('section',undefined,'box'),list=create('div'),form=create('section',undefined,'box');
+ const top=create('div',undefined,'toolbar');
+ top.append(button('+ Создать подписку',()=>edit(null),'primary'),create('span','Публичный домен: '+data.domain,'muted'));
+ box.append(create('h2','Подписки'),create('p','Одна подписка — отдельный UUID и пароль Trojan. Клиенты добавляются в выбранные inbound после проверки Xray. Применение перезапускает Xray.','muted'),top,list);
+ form.hidden=true;view.replaceChildren(box,form);
+ let editing=false;
+ leaveGuard=()=>!editing||confirm('Закрыть несохранённую форму подписки?');
+ function draw(){
+ list.replaceChildren();
+ if(!data.subscriptions.length){list.append(create('p','Подписок пока нет.','muted'));return}
+ const table=create('table',undefined,'inbound-table'),head=create('tr');
+ for(const label of ['Имя','Статус','UUID','Inbound','Действия'])head.append(create('th',label));table.append(head);
+ for(const record of data.subscriptions){
+ const row=create('tr'),actions=create('td'),status=record.enabled?(record.count?'Активна':'Нет доступных ключей'):'Отключена';
+ row.append(create('td',record.name),create('td',status+(record.missing?.length?' · отсутствуют: '+record.missing.join(', '):'')),create('td',record.uuid),create('td',record.tags.join(', ')));
+ actions.append(button('Правка',()=>edit(record)),button('Ссылки',()=>exports(record)),button('Удалить',async()=>{
+ if(!confirm('Удалить подписку и её клиентские ключи из Xray?'))return;
+ const result=await act(()=>request('subscription/save','POST',{operation:'delete',id:record.id}));
+ if(result&&view.isConnected){data=result;draw()}
+ },'danger'));
+ row.append(actions);table.append(row)
+ }
+ list.append(table);
+ }
+ function edit(record){
+ if(editing&&!confirm('Закрыть несохранённую форму?'))return;
+ editing=true;form.hidden=false;form.replaceChildren(create('h2',record?'Редактирование подписки':'Новая подписка'));
+ const grid=create('div',undefined,'grid2');
+ const name=field(grid,'Имя',record?.name||'');
+ const path=field(grid,'Публичный путь',record?.path||'');path.placeholder='/v2/api/случайные 15 символов';
+ const enabled=field(grid,'Состояние',String(record?.enabled??true),['true','false']);
+ form.append(grid,create('p','Пустой путь создаёт случайный адрес /v2/api/…; можно задать собственный полный путь, последний сегмент 10–64 латинских символа/цифры. Не используйте предсказуемые токены.','muted'));
+ const checks=create('div',undefined,'subscription-checks');
+ const selected=new Set(record?.tags||[]);
+ for(const inbound of data.inbounds){
+ const label=create('label',undefined,'subscription-choice'),input=create('input');input.type='checkbox';input.value=inbound.tag;input.checked=selected.has(inbound.tag);
+ label.append(input,create('span',inbound.tag+' · '+inbound.protocol+' / '+inbound.network+' / '+inbound.security+' :'+inbound.port));
+ checks.append(label)
+ }
+ if(!data.inbounds.length)checks.append(create('p','Нет совместимых VLESS, VMess или Trojan inbound. Сначала создайте и примените подключение.','notice'));
+ form.append(create('h3','Входящие подключения'),checks,create('p','VLESS TCP/RAW + TLS/REALITY получает xtls-rprx-vision. На других транспортах Flow не добавляется.','muted'));
+ const footer=create('div',undefined,'toolbar');
+ footer.append(button('Сохранить подписку',async()=>{
+ const tags=Array.from(checks.querySelectorAll('input:checked'),x=>x.value);
+ if(!name.value.trim()||!tags.length){flash('Введите имя и выберите хотя бы один inbound.',true);return}
+ if(!confirm('Применить изменения и перезапустить Xray?'))return;
+ const result=await act(()=>request('subscription/save','POST',{operation:record?'edit':'create',id:record?.id,name:name.value.trim(),path:path.value.trim(),enabled:enabled.value==='true',tags}));
+ if(result&&view.isConnected){data=result;editing=false;form.hidden=true;draw()}
+ },'primary'),button('Отмена',()=>{editing=false;form.hidden=true}));
+ form.append(footer);form.scrollIntoView({block:'start'});
+ }
+ function exports(record){
+ const panel=create('section',undefined,'box');panel.append(create('h2','Ссылки — '+record.name));
+ if(!record.enabled||!record.count){panel.append(create('p','Подписка не выдаёт действующих ключей.','notice'),button('Закрыть',()=>panel.remove()));view.append(panel);return}
+ const output=create('textarea',undefined,'link');output.readOnly=true;output.value=record.url;
+ const qr=create('img',undefined,'qr-code');qr.alt='QR подписки';qr.hidden=true;
+ function set(value){output.value=value;qr.hidden=true;qr.removeAttribute('src')}
+ const controls=create('div',undefined,'toolbar');
+ controls.append(button('Обычный HTTPS',()=>set(record.url)),button('Happ crypt5',async()=>{
+ if(!confirm('Для Happ URL подписки будет отправлен официальному сервису crypto.happ.su. Продолжить?'))return;
+ const result=await act(()=>request('subscription/crypto','POST',{id:record.id,provider:'happ',consent:true}));
+ if(result&&panel.isConnected)set(result.link)
+ }),button('INCY crypt1',async()=>{
+ const result=await act(()=>request('subscription/crypto','POST',{id:record.id,provider:'incy'}));
+ if(result&&panel.isConnected)set(result.link)
+ }),button('Копировать',()=>navigator.clipboard.writeText(output.value).catch(e=>flash(e.message,true))),button('QR-код',async()=>{
+ const result=await act(()=>request('qr','POST',{value:output.value}));if(result&&panel.isConnected){qr.src=result.image;qr.hidden=false}
+ }));
+ panel.append(create('p','Ссылка — секрет доступа. INCY crypt1 скрывает URL, но не обеспечивает самостоятельной защиты от извлечения.','muted'),output,controls,qr,button('Закрыть',()=>panel.remove()));view.append(panel);panel.scrollIntoView({block:'start'});
+ }
+ draw();
+ }catch(e){if(view.isConnected)view.replaceChildren(create('p',e.message,'notice'))}
+}
+async function updatePage(){
+ const view=root(),box=create('section',undefined,'box'),status=create('p','Получение состояния…'),available=create('p','Проверка ещё не выполнена.'),controls=create('div',undefined,'toolbar');
+ let candidate=null;
+ const install=button('Установить обновление',async()=>{
+ if(!candidate?.installable)return;
+ if(!confirm('Установить проверенный коммит '+candidate.latest.slice(0,12)+' из molltay-dev/mollray-panel/main? Панель перезапустится. Код доверенного репозитория выполняется с root-правами.'))return;
+ const result=await act(()=>request('update/start','POST',{sha:candidate.latest}));
+ if(result){install.disabled=true;status.textContent=result.message;candidate=null}
+ },'primary');install.disabled=true;
+ const check=button('Проверить GitHub',async()=>{
+ const result=await act(()=>request('update/check'));
+ if(!result||!view.isConnected)return;
+ candidate=result;available.textContent='Установлено: '+(result.installed?.slice(0,12)||'неизвестно')+' · GitHub: '+result.latest.slice(0,12)+' · CI: '+result.ci+' · '+result.message;
+ install.disabled=!result.installable;
+ });
+ controls.append(check,install);
+ box.append(create('h2','Обновление MollRay'),create('p','Только основная ветка официального репозитория, точный SHA и успешная CI. Обновление запускается отдельной службой, проверяет исходники и создаёт резервную копию. Xray Core и Telemt этой кнопкой не обновляются.','muted'),status,available,controls);
+ view.replaceChildren(box);
+ async function poll(){
+ if(!view.isConnected)return;
+ try{
+ const data=await request('update/status');if(!view.isConnected)return;
+ const job=data.job||{};status.textContent='Версия: '+(data.installed?.slice(0,12)||'неизвестно')+' · '+(job.state||'idle')+(job.message?' — '+job.message:'');
+ if(data.active){install.disabled=true;check.disabled=true}else{check.disabled=false;if(candidate)install.disabled=!candidate.installable}
+ }catch(e){if(view.isConnected)status.textContent='Связь с панелью временно недоступна: '+e.message}
+ if(view.isConnected)setTimeout(poll,3000)
+ }
+ await poll();
+}
+
 async function inbounds(){
  const view=root();
  try{

@@ -1,0 +1,286 @@
+"""Local subscription registry and sanitized public feed projection.
+
+The registry is readable by the unprivileged panel, never by nginx directly.
+Only the public feed bytes and optional profile title leave the public endpoint.
+"""
+import base64
+import grp
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import string
+import tempfile
+import urllib.parse
+import uuid
+
+STATE = Path('/var/lib/mollray-subscriptions/feeds.json')
+ENV = Path('/etc/mollray/panel.env')
+WEB = Path('/var/www/mollray')
+MAX_RECORDS = 100
+MAX_INBOUNDS = 30
+NETWORK_ALIASES = {'raw':'tcp','mkcp':'kcp','websocket':'ws','splithttp':'xhttp'}
+NETWORKS = {'tcp','ws','grpc','xhttp','httpupgrade','kcp'}
+PROTOCOLS = {'vless','vmess','trojan'}
+
+class SubscriptionError(ValueError):
+    pass
+
+def site_settings():
+    env = {}
+    for line in ENV.read_text().splitlines():
+        if '=' in line:
+            key,value=line.split('=',1)
+            env[key]=value
+    domain=env.get('MOLLRAY_SITE_DOMAIN','')
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}',domain) or '.' not in domain:
+        raise SubscriptionError('Не настроен публичный домен панели.')
+    return domain,env.get('MOLLRAY_PANEL_PATH','')
+
+def new_path():
+    return '/v2/api/'+''.join(secrets.choice(string.ascii_letters+string.digits) for _ in range(15))
+
+def validate_path(path, panel_path=''):
+    if not isinstance(path,str) or len(path)>180 or not re.fullmatch(r'/(?:[A-Za-z0-9_-]{1,48}/){0,5}[A-Za-z0-9_-]{10,64}',path):
+        raise SubscriptionError('Путь: 1–6 сегментов из букв, цифр, _ и -, последний сегмент 10–64 символа.')
+    if panel_path and (path.startswith(panel_path) or panel_path.startswith(path+'/')):
+        raise SubscriptionError('Путь пересекается с адресом управления.')
+    if (WEB/path.lstrip('/')).exists():
+        raise SubscriptionError('Этот путь уже занят файлом или каталогом сайта.')
+    return path
+
+def load():
+    if not STATE.exists():
+        return []
+    value=json.loads(STATE.read_text())
+    if not isinstance(value,list) or len(value)>MAX_RECORDS:
+        raise SubscriptionError('Повреждён реестр подписок.')
+    return value
+
+def publish(records):
+    """Atomic replacement: no partial feeds or private Xray keys."""
+    data=json.dumps(records,ensure_ascii=False,separators=(',',':')).encode()
+    if len(data)>2_000_000:
+        raise SubscriptionError('Реестр подписок слишком велик.')
+    group=grp.getgrnam('mollray').gr_gid
+    STATE.parent.mkdir(mode=0o750,parents=True,exist_ok=True)
+    os.chown(STATE.parent,0,group)
+    os.chmod(STATE.parent,0o750)
+    fd,tmp=tempfile.mkstemp(prefix='.feeds-',dir=STATE.parent)
+    try:
+        with os.fdopen(fd,'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chown(tmp,0,group)
+        os.chmod(tmp,0o640)
+        os.replace(tmp,STATE)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+def find_public(path):
+    if not isinstance(path,str) or len(path)>180:
+        return None
+    for record in load():
+        if secrets.compare_digest(record['path'],path) and record.get('enabled',True) and record.get('feed'):
+            return record
+    return None
+
+def network(inbound):
+    stream=inbound.get('streamSettings') or {}
+    n=stream.get('network') or 'tcp'
+    return NETWORK_ALIASES.get(n,n)
+
+def client_key(inbound):
+    settings=inbound.get('settings') or {}
+    return 'users' if 'users' in settings and 'clients' not in settings else 'clients'
+
+def eligible(inbound):
+    if not isinstance(inbound,dict):
+        return False
+    proto=inbound.get('protocol')
+    stream=inbound.get('streamSettings') or {}
+    sec=stream.get('security') or 'none'
+    settings=inbound.get('settings') or {}
+    port=inbound.get('port')
+    if not inbound.get('tag') or proto not in PROTOCOLS or network(inbound) not in NETWORKS or type(port) is not int or not 1<=port<=65535:
+        return False
+    if inbound.get('listen') in ('127.0.0.1','::1','localhost') or sec not in ('none','tls','reality'):
+        return False
+    if proto in ('vless','trojan') and sec=='none':
+        # Xray 26.11.9 rejects plaintext VLESS/Trojan outbounds to public domains.
+        return False
+    if proto=='vmess' and sec=='reality':
+        return False
+    if proto=='vless':
+        if settings.get('decryption','none') not in ('none',''):
+            return False
+        if settings.get('flow') not in (None,'','xtls-rprx-vision'):
+            return False
+        if settings.get('flow') and not (network(inbound)=='tcp' and sec in ('tls','reality')):
+            return False
+    if stream.get('finalmask'):
+        # The generic URI format cannot represent arbitrary custom masks.
+        return False
+    return isinstance(settings.get(client_key(inbound),[]),list)
+
+def inventory(config):
+    inbounds=config.get('inbounds') or []
+    counts={}
+    for i in inbounds:
+        tag=i.get('tag')
+        counts[tag]=counts.get(tag,0)+1
+    return [dict(tag=i['tag'],protocol=i['protocol'],port=i['port'],network=network(i),
+                 security=(i.get('streamSettings') or {}).get('security','none'))
+            for i in inbounds if eligible(i) and counts[i.get('tag')]==1]
+
+def credential(record,proto):
+    return record['password'] if proto=='trojan' else record['uuid']
+
+def client_matches(client,record,proto):
+    if not isinstance(client,dict) or proto not in PROTOCOLS:
+        return False
+    return client.get('password' if proto=='trojan' else 'id')==credential(record,proto)
+
+def remove_clients(config,record):
+    for inbound in config.get('inbounds') or []:
+        proto=inbound.get('protocol')
+        settings=inbound.get('settings') or {}
+        key=client_key(inbound)
+        if isinstance(settings.get(key),list):
+            settings[key]=[c for c in settings[key] if not client_matches(c,record,proto)]
+
+def attach_clients(config,record):
+    targets=set(record['tags'])
+    allowed={i['tag'] for i in inventory(config)}
+    if not targets or not targets<=allowed:
+        raise SubscriptionError('Выберите существующие совместимые inbound с уникальными тегами.')
+    for inbound in config.get('inbounds') or []:
+        if inbound.get('tag') not in targets:
+            continue
+        proto=inbound['protocol']
+        settings=inbound.setdefault('settings',{})
+        key=client_key(inbound)
+        sec=(inbound.get('streamSettings') or {}).get('security','none')
+        client={'email':'sub-'+record['id']}
+        if proto=='trojan':
+            client['password']=record['password']
+        else:
+            client['id']=record['uuid']
+            if proto=='vless':
+                client['flow']='xtls-rprx-vision' if network(inbound)=='tcp' and sec in ('tls','reality') else ''
+        settings.setdefault(key,[]).append(client)
+
+def mutate(config,records,request,domain,panel_path):
+    action=request.get('operation')
+    record_id=request.get('id')
+    old=next((r for r in records if r['id']==record_id),None)
+    if action=='delete':
+        if not old: raise SubscriptionError('Подписка не найдена.')
+        remove_clients(config,old)
+        return [r for r in records if r['id']!=record_id]
+    if action not in ('create','edit'):
+        raise SubscriptionError('Неизвестная операция подписки.')
+    if action=='edit' and not old:
+        raise SubscriptionError('Подписка не найдена.')
+    if action=='create' and len(records)>=MAX_RECORDS:
+        raise SubscriptionError('Достигнут лимит подписок.')
+    name=request.get('name')
+    if not isinstance(name,str) or not name.strip() or len(name)>80 or any(ord(c)<32 for c in name):
+        raise SubscriptionError('Имя подписки: 1–80 символов.')
+    tags=request.get('tags')
+    if not isinstance(tags,list) or not 1<=len(tags)<=MAX_INBOUNDS or not all(isinstance(t,str) and 1<=len(t)<=120 for t in tags) or len(set(tags))!=len(tags):
+        raise SubscriptionError('Выберите от 1 до 30 уникальных inbound.')
+    path=request.get('path') or (old['path'] if old else new_path())
+    validate_path(path,panel_path)
+    if any(r['path']==path and r is not old for r in records):
+        raise SubscriptionError('Этот адрес подписки уже используется.')
+    enabled=request.get('enabled',True)
+    if type(enabled) is not bool: raise SubscriptionError('Некорректный статус подписки.')
+    record=dict(old or {'id':uuid.uuid4().hex,'uuid':str(uuid.uuid4()),'password':secrets.token_hex(24)})
+    record.update(name=name.strip(),path=path,tags=tags,enabled=enabled)
+    if old: remove_clients(config,old)
+    if enabled: attach_clients(config,record)
+    return [r for r in records if r is not old]+[record]
+
+def build_link(inbound,client,domain,key_lookup):
+    proto=inbound['protocol']
+    stream=inbound.get('streamSettings') or {}
+    net=network(inbound)
+    sec=stream.get('security') or 'none'
+    query={'type':net,'security':sec}
+    if net=='ws':
+        ws=stream.get('wsSettings') or {}
+        query.update(path=ws.get('path','/'))
+        if ws.get('headers',{}).get('Host'): query['host']=ws['headers']['Host']
+    elif net=='grpc':
+        grpc=stream.get('grpcSettings') or {}
+        query.update(serviceName=grpc.get('serviceName',''),mode='multi' if grpc.get('multiMode') else 'gun')
+        if grpc.get('authority'): query['authority']=grpc['authority']
+    elif net in ('xhttp','httpupgrade'):
+        opts=stream.get(net+'Settings') or (stream.get('splithttpSettings') if net=='xhttp' else {}) or {}
+        query['path']=opts.get('path','/')
+        if opts.get('host'): query['host']=opts['host']
+        if net=='xhttp': query['mode']=opts.get('mode','auto')
+    elif net=='kcp':
+        query['headerType']='none'
+    if sec=='tls':
+        tls=stream.get('tlsSettings') or {}
+        query['sni']=tls.get('serverName') or domain
+        if tls.get('alpn'): query['alpn']=','.join(tls['alpn'])
+        if net!='kcp': query['fp']='chrome'
+    if sec=='reality':
+        reality=stream.get('realitySettings') or {}
+        names=reality.get('serverNames') or []
+        ids=reality.get('shortIds') or []
+        if not names or not ids or not reality.get('privateKey'):
+            raise SubscriptionError('REALITY: не заполнены параметры '+inbound['tag'])
+        query.update(sni=names[0],sid=ids[0],pbk=key_lookup(reality['privateKey']),fp='chrome')
+    label=inbound['tag']
+    if proto=='vmess':
+        obj={'v':'2','ps':label,'add':domain,'port':str(inbound['port']),'id':client['id'],'aid':'0',
+             'scy':'auto','net':net,'type':'none','host':query.get('host',''),
+             'path':query.get('path',query.get('serviceName','')),'tls':'tls' if sec=='tls' else '',
+             'sni':query.get('sni',''),'alpn':query.get('alpn',''),'fp':query.get('fp','')}
+        if net=='grpc':obj['type']=query['mode']
+        return 'vmess://'+base64.b64encode(json.dumps(obj,ensure_ascii=False,separators=(',',':')).encode()).decode()
+    if proto=='vless':
+        query['encryption']='none'
+        flow=client.get('flow') or (inbound.get('settings') or {}).get('flow')
+        if flow: query['flow']=flow
+    value=client['password' if proto=='trojan' else 'id']
+    return proto+'://'+urllib.parse.quote(value,safe='')+'@'+domain+':'+str(inbound['port'])+'?'+urllib.parse.urlencode(query)+'#'+urllib.parse.quote(label,safe='')
+
+def project(config,records,domain,key_lookup):
+    """Build public links only for credentials actually present in the new config."""
+    tags={i['tag'] for i in inventory(config)}
+    known={i['tag']:i for i in config.get('inbounds') or [] if i.get('tag') in tags}
+    result=[]
+    cache={}
+    def cached(private):
+        if private not in cache: cache[private]=key_lookup(private)
+        return cache[private]
+    for record in records:
+        links=[];missing=[]
+        for tag in record['tags']:
+            inbound=known.get(tag)
+            if not record.get('enabled',True):
+                break
+            if inbound is None:
+                missing.append(tag);continue
+            clients=(inbound.get('settings') or {}).get(client_key(inbound),[])
+            client=next((c for c in clients if client_matches(c,record,inbound['protocol'])),None)
+            if client is None:
+                missing.append(tag);continue
+            links.append(build_link(inbound,client,domain,cached))
+        feed=base64.b64encode(('\n'.join(links)+'\n').encode()).decode() if links else ''
+        result.append(dict(record,feed=feed,missing=missing,count=len(links)))
+    return result
+
+def admin_list(config,records,domain):
+    keys=('id','uuid','name','path','tags','enabled','count','missing')
+    return {'ok':True,'domain':domain,'inbounds':inventory(config),
+            'subscriptions':[dict({k:r.get(k) for k in keys},url='https://'+domain+r['path']) for r in records]}

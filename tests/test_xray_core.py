@@ -59,3 +59,29 @@ class XrayCoreMatrixTests(unittest.TestCase):
                 with self.subTest(network=network,security=security):
                     result=subprocess.run([XRAY,'run','-test','-config',str(path)],capture_output=True,text=True,timeout=15)
                     self.assertEqual(result.returncode==0,expected,result.stdout+result.stderr)
+
+    def test_subscription_generated_vision_client_validates_with_real_core(self):
+        import subscriptions
+        from urllib.parse import urlsplit, parse_qs
+        import base64
+        cfg={'inbounds':[{'tag':'vision','listen':'0.0.0.0','port':28443,'protocol':'vless',
+              'settings':{'decryption':'none','clients':[]},
+              'streamSettings':{'network':'tcp','security':'reality',
+                  'realitySettings':{'target':'example.com:443','serverNames':['example.com'],
+                                     'privateKey':self.keys['privateKey'],'shortIds':[self.keys['shortId']]}}}],
+             'outbounds':[{'protocol':'freedom','tag':'direct'}]}
+        records=subscriptions.mutate(cfg,[],{'operation':'create','name':'CI','tags':['vision']},'panel.example.com','')
+        feed=subscriptions.project(cfg,records,'panel.example.com',lambda private:self.keys['publicKey'])[0]
+        link=urlsplit(base64.b64decode(feed['feed']).decode().strip())
+        query=parse_qs(link.query)
+        self.assertEqual(query['flow'],['xtls-rprx-vision'])
+        client={'inbounds':[{'listen':'127.0.0.1','port':28080,'protocol':'socks'}],
+                'outbounds':[{'protocol':'vless','settings':{'vnext':[{'address':link.hostname,'port':link.port,
+                    'users':[{'id':link.username,'encryption':'none','flow':query['flow'][0]}]}]},
+                    'streamSettings':{'network':'tcp','security':'reality',
+                    'realitySettings':{'serverName':query['sni'][0],'fingerprint':query['fp'][0],
+                        'password':query['pbk'][0],'shortId':query['sid'][0]}}}]}
+        for name,value in [('subscription-server',cfg),('subscription-client',client)]:
+            path=self.root/(name+'.json');path.write_text(json.dumps(value))
+            result=subprocess.run([XRAY,'run','-test','-config',str(path)],capture_output=True,text=True,timeout=15)
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)

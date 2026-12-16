@@ -64,7 +64,7 @@ read -rp 'Продолжить установку пакетов и настро
 
 log 'Обновление репозиториев и установка Nginx, Certbot, Python.'
 apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nginx certbot curl ca-certificates python3 python3-qrcode openssl iproute2 tar unzip
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nginx certbot curl ca-certificates python3 python3-qrcode python3-cryptography openssl iproute2 tar unzip git nodejs
 command -v python3 >/dev/null || fail 'Python не найден.'
 if ss -ltnH | awk '{print $4}' | grep -Eq ":${PANEL_PORT}$"; then fail 'Порт панели занят.'; fi
 
@@ -158,18 +158,31 @@ chmod 0600 "$PANEL_ENV"
 printf '%s\n' "$PANEL_PASSWORD" > "$PANEL_PASS"
 chmod 0600 "$PANEL_PASS"
 
-curl -fsSL --retry 3 https://raw.githubusercontent.com/molltay-dev/mollray-panel/main/backend/server.py -o "$APP_DIR/server.py"
-curl -fsSL --retry 3 https://raw.githubusercontent.com/molltay-dev/mollray-panel/main/backend/agent.py -o "$APP_DIR/agent.py"
-chmod 0755 "$APP_DIR/server.py" "$APP_DIR/agent.py"
+# Fetch all application files from one immutable commit of the trusted repository.
+COMMIT=$(curl -fsSL --retry 3 https://api.github.com/repos/molltay-dev/mollray-panel/commits/main | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])')
+[[ $COMMIT =~ ^[0-9a-f]{40}$ ]] || fail 'GitHub не вернул корректный SHA.'
+SOURCE="https://raw.githubusercontent.com/molltay-dev/mollray-panel/$COMMIT"
+for f in server.py agent.py subscriptions.py metrics.py updater.py deploy.py; do
+  curl -fsSL --retry 3 "$SOURCE/backend/$f" -o "$APP_DIR/$f"
+  chmod 0755 "$APP_DIR/$f"
+done
+install -d -m 0755 "$APP_DIR/incy_link_encoder"
+for f in __init__.py _keymat.py LICENSE; do
+  curl -fsSL --retry 3 "$SOURCE/backend/incy_link_encoder/$f" -o "$APP_DIR/incy_link_encoder/$f"
+  chmod 0644 "$APP_DIR/incy_link_encoder/$f"
+done
 if ! id mollray >/dev/null 2>&1; then
   useradd --system --user-group --no-create-home --shell /usr/sbin/nologin mollray
 fi
-# Fetch frontend from this repository's main branch (installer and frontend ship together).
 install -d -m 0755 "$APP_DIR/frontend"
 for f in index.html style.css app.js; do
-  curl -fsSL --retry 3 "https://raw.githubusercontent.com/molltay-dev/mollray-panel/main/frontend/$f" -o "$APP_DIR/frontend/$f"
+  curl -fsSL --retry 3 "$SOURCE/frontend/$f" -o "$APP_DIR/frontend/$f"
   chmod 0644 "$APP_DIR/frontend/$f"
 done
+printf '%s\n' "$COMMIT" > "$APP_DIR/COMMIT"
+chmod 0644 "$APP_DIR/COMMIT"
+python3 -m compileall -q "$APP_DIR"
+node --check "$APP_DIR/frontend/app.js"
 cat > "$SERVICE_FILE" <<SERVICE
 [Unit]
 Description=MollRay Panel (loopback only)
@@ -275,6 +288,7 @@ systemctl is-active --quiet mollray-agent || fail 'Агент не запуст�
 systemctl is-active --quiet mollray-panel || fail 'Панель не запустилась. Проверьте: journalctl -u mollray-panel -n 50'
 nginx -t
 systemctl reload nginx
+python3 "$APP_DIR/deploy.py"
 install -d -m 0755 /etc/letsencrypt/renewal-hooks/deploy
 cat >/etc/letsencrypt/renewal-hooks/deploy/mollray-nginx <<'HOOK'
 #!/bin/sh
