@@ -73,6 +73,30 @@ class AgentSafetyTests(unittest.TestCase):
             self.assertEqual(result['publicKey'],'B'*43)
             self.assertEqual(command.call_args.args[-2:],('-i','A'*43))
 
+
+    def test_telemt_multiple_users_preserve_sections(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file=Path(tmp)/'telemt.toml'
+            file.write_text('[server]\nport = 17443\n[censorship]\ntls_domain = "old.example"\n[access.users]\nhello = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"\n[other]\nenabled = true\n')
+            with patch.object(self.agent,'TELEMT_CONFIG',file), patch.object(self.agent,'BACKUPS',Path(tmp)/'backups'), patch.object(self.agent,'run',return_value={'ok':True,'message':'active','code':0}):
+                self.agent.telemt_apply({'domain':'new.example','port':18443,'users':{'alice':'a'*32,'bob':'b'*32}})
+                result=self.agent.telemt_read()
+                self.assertEqual(result['users'],{'alice':'a'*32,'bob':'b'*32})
+                self.assertIn('[other]\nenabled = true',result['content'])
+    def test_cert_rejects_traversal(self):
+        with self.assertRaises(self.agent.ActionError):
+            self.agent.prepare_certificate('../private')
+    def test_certificate_names_only_fixed_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/'example.com').mkdir()
+            (root/'example.com'/'fullchain.pem').write_text('CERT')
+            (root/'example.com'/'privkey.pem').write_text('KEY')
+            with patch.object(self.agent,'CERT_LIVE',root), patch.object(self.agent,'run',return_value={'ok':True,'message':'notAfter=Jan 1 00:00:00 2030 GMT\nDNS:example.com, DNS:www.example.com','code':0}):
+                certs=self.agent.certificate_names()['certificates']
+                self.assertEqual(certs[0]['domains'],['example.com','www.example.com'])
+                self.assertNotIn('KEY',json.dumps(certs))
+
 class WebTests(unittest.TestCase):
     def setUp(self):
         salt=b'0123456789abcdef'
@@ -132,6 +156,23 @@ class WebTests(unittest.TestCase):
             status,_,_=self.call('POST','/abc/xyz/api/service',payload,{**headers,'X-MollRay-CSRF':csrf})
         self.assertEqual(status,200)
         self.assertTrue(agent.called)
+    def test_qr_requires_csrf_and_auth(self):
+        payload=json.dumps({'value':'vless://example'}).encode()
+        code,_,_=self.call('POST','/abc/xyz/api/qr',payload,{'Content-Type':'application/json'})
+        self.assertEqual(code,401)
+        cookie=self.login()
+        code,_,_=self.call('POST','/abc/xyz/api/qr',payload,{'Cookie':cookie,'Content-Type':'application/json'})
+        self.assertEqual(code,403)
+    def test_qr_local_generation(self):
+        import importlib.util
+        if importlib.util.find_spec('qrcode') is None:
+            self.skipTest('python3-qrcode not installed')
+        cookie=self.login()
+        _,_,body=self.call('GET','/abc/xyz/api/session',headers={'Cookie':cookie})
+        csrf=json.loads(body)['csrf']
+        code,_,body=self.call('POST','/abc/xyz/api/qr',json.dumps({'value':'vless://example'}),{'Cookie':cookie,'Content-Type':'application/json','X-MollRay-CSRF':csrf})
+        self.assertEqual(code,200)
+        self.assertTrue(json.loads(body)['image'].startswith('data:image/svg+xml;base64,'))
     def test_reject_cross_origin(self):
         code,_,_=self.call('POST','/abc/xyz/',b'x',{'Origin':'https://malicious.invalid'})
         self.assertEqual(code,403)
