@@ -97,6 +97,29 @@ class AgentSafetyTests(unittest.TestCase):
                 self.assertEqual(certs[0]['domains'],['example.com','www.example.com'])
                 self.assertNotIn('KEY',json.dumps(certs))
 
+
+    def test_xray_stale_revision_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file=Path(tmp)/'config.json'
+            file.write_text('{"inbounds":[]}')
+            with patch.object(self.agent,'XRAY_CONFIG',file), patch.object(self.agent,'validate_xray',return_value={'ok':True}), patch.object(self.agent,'run') as command:
+                with self.assertRaises(self.agent.ActionError):
+                    self.agent.apply_xray('{"outbounds":[]}',revision='old')
+                self.assertEqual(file.read_text(),'{"inbounds":[]}')
+                command.assert_not_called()
+    def test_xray_rolls_back_restart_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file=Path(tmp)/'config.json'
+            file.write_text('{"inbounds":[]}')
+            def command(*args,**kwargs):
+                if args[:2]==('systemctl','restart'):
+                    raise self.agent.ActionError('restart timed out')
+                return {'ok':False,'message':'inactive','code':3}
+            with patch.object(self.agent,'XRAY_CONFIG',file), patch.object(self.agent,'BACKUPS',Path(tmp)/'backups'), patch.object(self.agent,'validate_xray',return_value={'ok':True}), patch.object(self.agent,'run',side_effect=command):
+                with self.assertRaises(self.agent.ActionError):
+                    self.agent.apply_xray('{"outbounds":[]}')
+                self.assertEqual(file.read_text(),'{"inbounds":[]}')
+
 class WebTests(unittest.TestCase):
     def setUp(self):
         salt=b'0123456789abcdef'
