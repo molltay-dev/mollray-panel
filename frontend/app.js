@@ -1,4 +1,5 @@
 'use strict';
+let leaveGuard=null;
 const routes={overview:'Обзор',inbounds:'Подключения',telemt:'Telegram Proxy',xray:'Xray JSON',services:'Службы',website:'Сайт Nginx',logs:'Журналы',about:'О проекте'};
 const names={nginx:'Nginx',xray:'Xray Core',telemt:'Telemt'};
 const $=id=>document.getElementById(id);
@@ -11,7 +12,7 @@ async function request(route,method='GET',payload){const headers={'Accept':'appl
 async function act(fn,success){if(busy)return;busy=true;clearFlash();try{const result=await fn();flash(result.message||success||'Готово');return result}catch(error){flash(error.message,true)}finally{busy=false}}
 function loading(){return create('p','Загрузка данных с VPS…','muted')}
 function root(){const view=$('view');view.replaceChildren(loading());return view}
-function selectPage(next){if(!routes[next])return;page=next;clearFlash();render()}
+function selectPage(next){if(!routes[next])return;if(leaveGuard&&!leaveGuard())return;leaveGuard=null;page=next;clearFlash();render()}
 function navigation(){const nav=$('nav');nav.replaceChildren();for(const [key,label] of Object.entries(routes))nav.append(button(label,()=>selectPage(key),page===key?'active':''))}
 async function overview(){const view=root();try{const state=await request('status');const cards=create('div',undefined,'cards');for(const [name,status] of Object.entries(state.services)){const c=create('article',undefined,'card');c.append(create('span',names[name]||name,'muted'),create('strong',status==='active'?'● Работает':status==='inactive'?'○ Остановлен':status,'value'));cards.append(c)}const box=create('section',undefined,'box');box.append(create('h2','Текущее состояние'),create('p','Это реальные статусы служб на VPS, полученные через локальный агент.','muted'));box.append(create('p','Конфиг Xray: '+(state.xray_config_exists?'найден':'не найден')),create('p','HTML сайта: '+(state.site_exists?'найден':'не найден')));const actions=create('div',undefined,'actions');actions.append(button('Открыть Xray JSON',()=>selectPage('xray'),'primary'),button('Управление службами',()=>selectPage('services')));box.append(actions);view.replaceChildren(cards,box)}catch(error){view.replaceChildren(create('div','Не удалось получить состояние VPS: '+error.message,'notice'))}}
 async function xray(){const view=root();try{const data=await request('xray');const box=create('section',undefined,'box');box.append(create('div','Xray Core / конфигурация','tag'),create('h2','Редактор config.json'),create('p','Изменения сохраняются на VPS только после проверки ядром. Перед записью создаётся резервная копия, при ошибке запуска выполняется откат.','muted'));const editor=create('textarea',undefined,'editor');editor.value=data.content;editor.spellcheck=false;editor.setAttribute('aria-label','Xray config.json');const controls=create('div',undefined,'toolbar');const output=create('div','Правки пока не применены.','log');output.setAttribute('aria-live','polite');const test=button('✓ Проверить конфиг',async()=>{const result=await act(()=>request('xray/validate','POST',{content:editor.value}));if(result)output.textContent=result.message||'Xray: конфигурация корректна.'});const apply=button('Применить и перезапустить',async()=>{if(!confirm('Применить изменённый Xray JSON и перезапустить Xray? Активные соединения могут оборваться.'))return;const result=await act(()=>request('xray/apply','POST',{content:editor.value}));if(result)output.textContent=result.message},'primary');controls.append(test,apply);box.append(editor,controls,output);view.replaceChildren(box)}catch(error){view.replaceChildren(create('div',error.message,'notice'))}}
@@ -20,7 +21,7 @@ async function website(){const view=root();try{const data=await request('site');
 async function logs(){const view=root();const box=create('section',undefined,'box');const controls=create('div',undefined,'toolbar');const select=create('select');for(const s of ['nginx','xray','telemt','mollray-panel','mollray-agent']){const opt=create('option',s);opt.value=s;select.append(opt)}const output=create('pre','', 'log');const refresh=async()=>{output.textContent='Получение журнала…';try{const result=await request('logs?service='+encodeURIComponent(select.value));output.textContent=result.content||'Журнал пуст.'}catch(error){output.textContent=error.message}};controls.append(select,button('↻ Обновить журнал',refresh));select.onchange=refresh;box.append(create('h2','Журналы сервисов'),create('p','Последние 75 строк. Секреты могут встречаться в журналах сторонних сервисов — не публикуйте их.','muted'),controls,output);view.replaceChildren(box);await refresh()}
 function about(){const view=$('view');const box=create('section',undefined,'box');box.append(create('h2','Developer MVP'),create('p','Этот выпуск обеспечивает реальные статусы, управление разрешёнными службами, редактирование Xray JSON и HTML сайта, диагностику Nginx и просмотр журналов.','muted'),create('p','Пока не реализованы: автоматическая генерация VLESS/REALITY, WireGuard/AmneziaWG, DNS, маршрутизация, подписки, мультихопы и multi-VPS. Все будущие функции появятся поэтапно.','muted'),create('p','Безопасность: веб-процесс работает без root, операции выполняет ограниченный агент через локальный Unix-сокет. Панель доступна только после входа.','muted'));view.replaceChildren(box)}
 async function render(){navigation();$('title').textContent=routes[page];const current=page;switch(current){case 'overview':return overview();case 'inbounds':return inbounds();case 'telemt':return telemt();case 'xray':return xray();case 'services':return services();case 'website':return website();case 'logs':return logs();default:return about()}}
-$('refresh').onclick=()=>render();(async()=>{try{const res=await request('session');csrf=res.csrf;await render()}catch(error){flash(error.message,true)}})();
+$('refresh').onclick=()=>{if(leaveGuard&&!leaveGuard())return;leaveGuard=null;render()};(async()=>{try{const res=await request('session');csrf=res.csrf;await render()}catch(error){flash(error.message,true)}})();
 
 function field(parent,label,value='',options=null,type='text'){
  const wrap=create('label',undefined,'field');wrap.append(create('span',label));
@@ -37,6 +38,7 @@ async function inbounds(){
  if(!Array.isArray(config.inbounds))throw Error('inbounds должен быть массивом');
  const clone=x=>JSON.parse(JSON.stringify(x));
  let dirty=false,editing=false;
+ leaveGuard=()=>!(dirty||editing)||confirm('Есть несохранённые изменения. Покинуть страницу?');
  const box=create('section',undefined,'box'), list=create('div'), form=create('section',undefined,'box');
  const summary=create('span','','muted');
  const top=create('div',undefined,'toolbar');
@@ -217,7 +219,7 @@ async function showLinks(v){
  if(proto==='shadowsocks')links.push('ss://'+b64(v.settings.method+':'+v.settings.password).replace(/=+$/,'').replace(/\+/g,'-').replace(/\//g,'_')+'@'+host+':'+v.port+'#'+encodeURIComponent(v.tag||proto));
  if(!links.length)throw Error('Для этого подключения нет поддерживаемых ссылок.');
  const box=create('section',undefined,'box');box.append(create('h2','Ссылки подключения'),create('p','Адрес: '+host+'. Убедитесь, что черновик применён и порт доступен.','muted'));
- for(const link of links){const input=create('textarea',undefined,'link');input.value=link;input.readOnly=true;box.append(input,button('Копировать',()=>navigator.clipboard.writeText(link).catch(e=>flash(e.message,true))))}
+ for(const link of links){const input=create('textarea',undefined,'link');input.value=link;input.readOnly=true;const qr=create('img',undefined,'qr-code');qr.alt='QR-код подключения';qr.hidden=true;box.append(input,button('Копировать',()=>navigator.clipboard.writeText(link).catch(e=>flash(e.message,true))),button('QR-код',async()=>{if(!qr.hidden){qr.hidden=true;return}const result=await act(()=>request('qr','POST',{value:link}));if(result){qr.src=result.image;qr.hidden=false}}),qr)}
  box.append(button('Закрыть',()=>box.remove()));$('view').append(box);box.scrollIntoView();
  }catch(e){flash(e.message,true)}
 }
