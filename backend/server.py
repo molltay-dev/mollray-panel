@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Authenticated developer-only interface for MollRay; listener is loopback-only."""
+import base64
+import io
 import hashlib
 import hmac
 import http.cookies
@@ -173,6 +175,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not isinstance(request, dict): raise ValueError('Ожидался JSON-объект.')
         except (ValueError, UnicodeError) as error:
             return self.jsend(400, {'ok': False, 'error': str(error)})
+        if suffix == 'api/qr':
+            value = request.get('value')
+            if not isinstance(value, str) or not value or len(value.encode('utf-8')) > 1800:
+                return self.jsend(400, {'ok': False, 'error': 'Ссылка должна занимать не более 1800 байт.'})
+            try:
+                import qrcode
+                import qrcode.image.svg
+                img = qrcode.make(value, image_factory=qrcode.image.svg.SvgPathImage, box_size=6, border=4)
+                output = io.BytesIO()
+                img.save(output)
+                return self.jsend(200, {'ok': True, 'image': 'data:image/svg+xml;base64,' + base64.b64encode(output.getvalue()).decode('ascii')})
+            except ImportError:
+                return self.jsend(503, {'ok': False, 'error': 'Для QR-кодов установите python3-qrcode на VPS.'})
+            except qrcode.exceptions.DataOverflowError:
+                return self.jsend(400, {'ok': False, 'error': 'Ссылка слишком длинная для QR.'})
         paths = {'reality/generate': 'reality_generate', 'reality/public': 'reality_public', 'telemt/apply': 'telemt_apply', 'xray/validate': 'xray_validate', 'xray/apply': 'xray_apply', 'site/save': 'site_write', 'nginx/test': 'nginx_test', 'service': 'service'}
         action = paths.get(suffix[4:])
         if not action: return self.jsend(404, {'ok': False, 'error': 'Операция не найдена.'})
