@@ -22,13 +22,15 @@ import subprocess
 import tempfile
 import threading
 from datetime import datetime, timezone
+import subscriptions
+import updater
 
 SOCKET = pathlib.Path('/run/mollray/agent.sock')
 XRAY_CONFIG = pathlib.Path('/usr/local/etc/xray/config.json')
 SITE_HTML = pathlib.Path('/var/www/mollray/index.html')
 BACKUPS = pathlib.Path('/var/lib/mollray/backups')
 SERVICES = ('nginx', 'xray', 'telemt')
-LOCK = threading.Lock()
+LOCK = threading.RLock()
 MAX_BYTES = 300_000
 
 class ActionError(Exception):
@@ -94,7 +96,7 @@ def make_backup(path, key):
         old.unlink(missing_ok=True)
     return str(target) if path.exists() else None
 
-def apply_xray(config, revision=None):
+def apply_xray(config, revision=None, subscription_records=None):
     tested = validate_xray(config)
     if not tested['ok']:
         raise ActionError('Xray отклонил конфигурацию: ' + tested['message'])
@@ -103,6 +105,12 @@ def apply_xray(config, revision=None):
         current_revision = hashlib.sha256(previous or b'').hexdigest()
         if revision is not None and revision != current_revision:
             raise ActionError('Конфигурация изменилась на сервере. Обновите страницу перед сохранением.')
+        records = subscriptions.load() if subscription_records is None else subscription_records
+        projection = None
+        if records or subscription_records is not None:
+            domain, _ = subscriptions.site_settings()
+            projection = subscriptions.project(json.loads(config), records, domain,
+                                               lambda private: reality_keys({'privateKey': private})['publicKey'])
         was_active = run('systemctl', 'is-active', 'xray', timeout=5)['ok']
         backup = make_backup(XRAY_CONFIG, 'xray')
         atomic_write(XRAY_CONFIG, config.encode('utf-8'))
@@ -110,7 +118,9 @@ def apply_xray(config, revision=None):
             run('systemctl', 'restart', 'xray', timeout=20, check=True)
             time.sleep(0.5)
             run('systemctl', 'is-active', 'xray', timeout=5, check=True)
-        except ActionError as error:
+            if projection is not None:
+                subscriptions.publish(projection)
+        except (ActionError, OSError, ValueError) as error:
             if previous is None:
                 XRAY_CONFIG.unlink(missing_ok=True)
             else:
@@ -122,6 +132,22 @@ def apply_xray(config, revision=None):
             raise ActionError('Xray не запустился; предыдущая конфигурация восстановлена. ' + str(error))
         run('systemctl', 'enable', 'xray', timeout=10)
     return {'ok': True, 'message': 'Конфигурация применена, Xray перезапущен.', 'backup': backup, 'revision': hashlib.sha256(config.encode('utf-8')).hexdigest()}
+
+def subscription_action(request):
+    with LOCK:
+        if not XRAY_CONFIG.is_file():
+            raise ActionError('Конфиг Xray отсутствует.')
+        raw = XRAY_CONFIG.read_bytes()
+        config = json.loads(raw)
+        records = subscriptions.load()
+        domain, panel_path = subscriptions.site_settings()
+        if request.get('action') == 'subscriptions_list':
+            return subscriptions.admin_list(config, records, domain)
+        changed = subscriptions.mutate(config, records, request, domain, panel_path)
+        result = apply_xray(json.dumps(config, ensure_ascii=False, indent=2),
+                            hashlib.sha256(raw).hexdigest(), subscription_records=changed)
+        return {**subscriptions.admin_list(config, subscriptions.load(), domain),
+                'message': result['message'] + ' Подписки обновлены.'}
 
 def update_site(content):
     if not isinstance(content, str) or not content or len(content.encode('utf-8')) > 150_000:
@@ -136,7 +162,11 @@ def status():
     for name in SERVICES:
         state = run('systemctl', 'is-active', name, timeout=5)
         result[name] = state['message'].split('\n')[0] if state['message'] else 'unknown'
-    return {'ok': True, 'services': result, 'xray_config_exists': XRAY_CONFIG.is_file(), 'site_exists': SITE_HTML.is_file()}
+    components = {}
+    for name in ('mollray-panel','mollray-agent','certbot.timer'):
+        state = run('systemctl', 'is-active', name, timeout=5)
+        components[name] = state['message'].split('\n')[0] if state['message'] else 'unknown'
+    return {'ok': True, 'services': result, 'components': components, 'xray_config_exists': XRAY_CONFIG.is_file(), 'site_exists': SITE_HTML.is_file()}
 
 TELEMT_CONFIG = pathlib.Path('/etc/telemt/telemt.toml')
 
@@ -454,6 +484,10 @@ def dispatch(request):
         raise ActionError('Некорректный запрос.')
     action = request.get('action')
     if action == 'status': return status()
+    if action in ('subscriptions_list','subscription_save'): return subscription_action(request)
+    if action == 'update_check': return updater.check()
+    if action == 'update_status': return updater.status()
+    if action == 'update_start': return updater.start(request.get('sha'))
     if action == 'certificates': return certificate_names()
     if action == 'certificate_prepare':
         with LOCK: return prepare_certificate(request.get('name'))
