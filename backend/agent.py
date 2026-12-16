@@ -119,6 +119,7 @@ def apply_xray(config, revision=None, subscription_records=None):
             time.sleep(0.5)
             run('systemctl', 'is-active', 'xray', timeout=5, check=True)
             if projection is not None:
+                make_backup(subscriptions.STATE, 'subscriptions')
                 subscriptions.publish(projection)
         except (ActionError, OSError, ValueError) as error:
             if previous is None:
@@ -130,8 +131,14 @@ def apply_xray(config, revision=None, subscription_records=None):
             except ActionError as rollback_error:
                 raise ActionError('Конфигурация восстановлена, но восстановить состояние Xray не удалось: ' + str(rollback_error)) from error
             raise ActionError('Xray не запустился; предыдущая конфигурация восстановлена. ' + str(error))
-        run('systemctl', 'enable', 'xray', timeout=10)
-    return {'ok': True, 'message': 'Конфигурация применена, Xray перезапущен.', 'backup': backup, 'revision': hashlib.sha256(config.encode('utf-8')).hexdigest()}
+        message = 'Конфигурация применена, Xray перезапущен.'
+        try:
+            enabled = run('systemctl', 'enable', 'xray', timeout=10)
+            if not enabled['ok']:
+                message += ' Не удалось включить автозапуск.'
+        except ActionError:
+            message += ' Не удалось включить автозапуск.'
+    return {'ok': True, 'message': message, 'backup': backup, 'revision': hashlib.sha256(config.encode('utf-8')).hexdigest()}
 
 def subscription_action(request):
     with LOCK:
