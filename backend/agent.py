@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Privileged local agent. Only allowlisted operations over a group-owned Unix socket."""
 import json
+import hashlib
+import time
 import re
 import tomllib
 import secrets
@@ -88,25 +90,34 @@ def make_backup(path, key):
         old.unlink(missing_ok=True)
     return str(target) if path.exists() else None
 
-def apply_xray(config):
+def apply_xray(config, revision=None):
     tested = validate_xray(config)
     if not tested['ok']:
         raise ActionError('Xray отклонил конфигурацию: ' + tested['message'])
     with LOCK:
         previous = XRAY_CONFIG.read_bytes() if XRAY_CONFIG.exists() else None
+        current_revision = hashlib.sha256(previous or b'').hexdigest()
+        if revision is not None and revision != current_revision:
+            raise ActionError('Конфигурация изменилась на сервере. Обновите страницу перед сохранением.')
+        was_active = run('systemctl', 'is-active', 'xray', timeout=5)['ok']
         backup = make_backup(XRAY_CONFIG, 'xray')
         atomic_write(XRAY_CONFIG, config.encode('utf-8'))
-        result = run('systemctl', 'restart', 'xray', timeout=20)
-        if not result['ok']:
+        try:
+            run('systemctl', 'restart', 'xray', timeout=20, check=True)
+            time.sleep(0.5)
+            run('systemctl', 'is-active', 'xray', timeout=5, check=True)
+        except ActionError as error:
             if previous is None:
                 XRAY_CONFIG.unlink(missing_ok=True)
             else:
                 atomic_write(XRAY_CONFIG, previous)
-            run('systemctl', 'restart', 'xray', timeout=20)
-            raise ActionError('Xray не запустился; конфигурация восстановлена. ' + result['message'])
-    # Applying a valid config also enables Xray after reboot; the initial installer leaves it disabled.
-    run('systemctl', 'enable', 'xray', timeout=10)
-    return {'ok': True, 'message': 'Конфигурация применена, Xray перезапущен.', 'backup': backup}
+            try:
+                run('systemctl', 'restart' if was_active else 'stop', 'xray', timeout=20, check=True)
+            except ActionError as rollback_error:
+                raise ActionError('Конфигурация восстановлена, но восстановить состояние Xray не удалось: ' + str(rollback_error)) from error
+            raise ActionError('Xray не запустился; предыдущая конфигурация восстановлена. ' + str(error))
+        run('systemctl', 'enable', 'xray', timeout=10)
+    return {'ok': True, 'message': 'Конфигурация применена, Xray перезапущен.', 'backup': backup, 'revision': hashlib.sha256(config.encode('utf-8')).hexdigest()}
 
 def update_site(content):
     if not isinstance(content, str) or not content or len(content.encode('utf-8')) > 150_000:
@@ -317,9 +328,10 @@ def dispatch(request):
     if action == 'telemt_apply': return telemt_apply(request)
     if action == 'xray_read':
         if not XRAY_CONFIG.is_file(): raise ActionError('Конфиг Xray не найден.')
-        return {'ok': True, 'content': XRAY_CONFIG.read_text(encoding='utf-8')}
+        raw = XRAY_CONFIG.read_bytes()
+        return {'ok': True, 'content': raw.decode('utf-8'), 'revision': hashlib.sha256(raw).hexdigest()}
     if action == 'xray_validate': return validate_xray(request.get('content'))
-    if action == 'xray_apply': return apply_xray(request.get('content'))
+    if action == 'xray_apply': return apply_xray(request.get('content'), request.get('revision'))
     if action == 'site_read':
         if not SITE_HTML.is_file(): raise ActionError('HTML сайта не найден.')
         return {'ok': True, 'content': SITE_HTML.read_text(encoding='utf-8')}
