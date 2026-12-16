@@ -275,7 +275,7 @@ async function inbounds(){
  short.value=hexSecret().slice(0,16);shortExplicit=true;
  }));
  securityFields.append(keyControls);
- readSecurity=()=>{const out={...base,target:target.value.trim(),serverNames:sni.value.split(',').map(x=>x.trim()).filter(Boolean),privateKey:privateKey.value.trim(),shortIds:short.value.split(',').map(x=>x.trim())};delete out.dest;return out};return
+ readSecurity=()=>{const out={...base,target:target.value.trim(),serverNames:sni.value.split(',').map(x=>x.trim()).filter(Boolean),privateKey:privateKey.value.trim(),shortIds:shortExplicit?short.value.split(',').map(x=>x.trim()):[]};delete out.dest;return out};return
  }
  readSecurity=()=>({});
  }
