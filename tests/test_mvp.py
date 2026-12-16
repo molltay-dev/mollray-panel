@@ -68,7 +68,7 @@ class AgentSafetyTests(unittest.TestCase):
                 self.agent.reality_keys({'privateKey':'--invalid'})
             command.assert_not_called()
     def test_reality_public_key_parser(self):
-        with patch.object(self.agent,'run',return_value={'ok':True,'message':'PrivateKey: '+ 'A'*43+'\nPassword: '+'B'*43+'\nHash32: C','code':0}) as command:
+        with patch.object(self.agent,'run',return_value={'ok':True,'message':'PrivateKey: '+ 'A'*43+'\nPassword (PublicKey): '+'B'*43+'\nHash32: C','code':0}) as command:
             result=self.agent.reality_keys({'privateKey':'A'*43})
             self.assertEqual(result['publicKey'],'B'*43)
             self.assertEqual(command.call_args.args[-2:],('-i','A'*43))
