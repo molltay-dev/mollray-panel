@@ -110,6 +110,9 @@ def eligible(inbound):
         return False
     if inbound.get('listen') in ('127.0.0.1','::1','localhost') or sec not in ('none','tls','reality'):
         return False
+    if proto in ('vless','trojan') and sec=='none':
+        # Xray 26.11.9 rejects plaintext VLESS/Trojan outbounds to public domains.
+        return False
     if proto=='vmess' and sec=='reality':
         return False
     if proto=='vless':
@@ -253,7 +256,8 @@ def build_link(inbound,client,domain,key_lookup):
 
 def project(config,records,domain,key_lookup):
     """Build public links only for credentials actually present in the new config."""
-    known={i['tag']:i for i in config.get('inbounds') or [] if eligible(i)}
+    tags={i['tag'] for i in inventory(config)}
+    known={i['tag']:i for i in config.get('inbounds') or [] if i.get('tag') in tags}
     result=[]
     cache={}
     def cached(private):
