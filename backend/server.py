@@ -199,6 +199,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if action == 'telemt_apply':
             for key in ('domain', 'port', 'secret', 'users'): payload[key] = request.get(key)
         if action in ('xray_validate', 'xray_apply', 'site_write'): payload['content'] = request.get('content')
+        if action == 'xray_apply': payload['revision'] = request.get('revision')
         if action == 'service':
             payload['name'] = request.get('name')
             payload['operation'] = request.get('operation')
