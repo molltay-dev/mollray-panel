@@ -120,6 +120,68 @@ class AgentSafetyTests(unittest.TestCase):
                     self.agent.apply_xray('{"outbounds":[]}')
                 self.assertEqual(file.read_text(),'{"inbounds":[]}')
 
+
+    def test_reality_matrix_rejects_unsupported_transport_before_core(self):
+        for network in ('kcp','mkcp','ws','websocket','httpupgrade'):
+            cfg={'inbounds':[{'tag':'test','streamSettings':{'network':network,'security':'reality'}}]}
+            with self.subTest(network=network), patch.object(self.agent,'run') as command:
+                with self.assertRaises(self.agent.ActionError):
+                    self.agent.validate_xray(json.dumps(cfg))
+                command.assert_not_called()
+    def test_reality_matrix_accepts_core_supported_options(self):
+        for network,security in [('tcp','reality'),('raw','reality'),('xhttp','reality'),('grpc','reality'),('kcp','tls'),('kcp','none')]:
+            cfg={'inbounds':[{'streamSettings':{'network':network,'security':security}}]}
+            with self.subTest(network=network,security=security), patch.object(self.agent,'run',return_value={'ok':True,'message':'OK','code':0}):
+                self.assertTrue(self.agent.validate_xray(json.dumps(cfg))['ok'])
+    def test_reality_host_normalization(self):
+        for value in ('Example.COM','example.com:443','https://example.com/path?query=1'):
+            self.assertEqual(self.agent.normalize_reality_host(value),'example.com')
+        for value in ('localhost','127.0.0.1','[::1]','https://user@example.com','http://example.com','example.com:8080','name.internal','bad..example.com'):
+            with self.subTest(value=value), self.assertRaises(self.agent.ActionError):
+                self.agent.normalize_reality_host(value)
+    def test_reality_dns_private_and_mixed_answers_blocked(self):
+        import socket
+        def row(ip): return (socket.AF_INET,socket.SOCK_STREAM,socket.IPPROTO_TCP,'',(ip,443))
+        for answers in ([row('127.0.0.1')],[row('8.8.8.8'),row('192.168.1.1')]):
+            with patch.object(self.agent.socket,'getaddrinfo',return_value=answers), patch.object(self.agent.socket,'socket') as connect:
+                self.assertFalse(self.agent.probe_reality_host('example.com')['ok'])
+                connect.assert_not_called()
+        self.assertFalse(self.agent.public_address('::ffff:127.0.0.1'))
+        self.assertFalse(self.agent.public_address('ff02::1'))
+    def test_reality_scan_auto_checks_15_and_picks_success(self):
+        hosts=list(self.agent.REALITY_TARGETS)
+        self.assertEqual(len(set(hosts)),15)
+        result=[{'host':h,'ok':i<2,'latencyMs':i+1} for i,h in enumerate(hosts)]
+        from types import SimpleNamespace
+        with patch.object(self.agent.subprocess,'run',return_value=SimpleNamespace(returncode=0,stdout=json.dumps(result))) as worker:
+            scan=self.agent.scan_reality({'mode':'auto'})
+            self.assertIn(scan['selected'],result[:2])
+            self.assertEqual(json.loads(worker.call_args.kwargs['input']),hosts)
+            self.assertEqual(worker.call_args.kwargs['timeout'],24)
+    def test_reality_custom_failure_and_busy(self):
+        from types import SimpleNamespace
+        result=[{'host':'example.com','ok':False,'latencyMs':10,'reason':'TLS error'}]
+        with patch.object(self.agent.subprocess,'run',return_value=SimpleNamespace(returncode=0,stdout=json.dumps(result))) as worker:
+            scan=self.agent.scan_reality({'mode':'custom','host':'https://example.com/'})
+            self.assertIsNone(scan['selected'])
+            self.assertEqual(json.loads(worker.call_args.kwargs['input']),['example.com'])
+        with self.agent.REALITY_PROBE_LOCK:
+            with self.assertRaises(self.agent.ActionError):
+                self.agent.scan_reality({'mode':'auto'})
+    def test_reality_worker_timeout_releases_lock(self):
+        import subprocess
+        with patch.object(self.agent.subprocess,'run',side_effect=subprocess.TimeoutExpired('worker',24)):
+            with self.assertRaises(self.agent.ActionError):
+                self.agent.scan_reality({'mode':'auto'})
+        self.assertFalse(self.agent.REALITY_PROBE_LOCK.locked())
+    def test_reality_keypair_does_not_scan_sites(self):
+        with patch.object(self.agent,'run',return_value={'ok':True,'message':'PrivateKey: '+'A'*43+'\nPassword (PublicKey): '+'B'*43,'code':0}), patch.object(self.agent,'scan_reality') as scan:
+            result=self.agent.reality_keys({})
+            self.assertEqual(result['privateKey'],'A'*43)
+            self.assertEqual(result['publicKey'],'B'*43)
+            self.assertRegex(result['shortId'],r'^[0-9a-f]{16}$')
+            scan.assert_not_called()
+
 class WebTests(unittest.TestCase):
     def setUp(self):
         salt=b'0123456789abcdef'
@@ -196,6 +258,20 @@ class WebTests(unittest.TestCase):
         code,_,body=self.call('POST','/abc/xyz/api/qr',json.dumps({'value':'vless://example'}),{'Cookie':cookie,'Content-Type':'application/json','X-MollRay-CSRF':csrf})
         self.assertEqual(code,200)
         self.assertTrue(json.loads(body)['image'].startswith('data:image/svg+xml;base64,'))
+    def test_reality_scan_requires_auth_and_forwards_only_allowed_fields(self):
+        payload=json.dumps({'mode':'custom','host':'example.com','command':'id'}).encode()
+        code,_,_=self.call('POST','/abc/xyz/api/reality/scan',payload,{'Content-Type':'application/json'})
+        self.assertEqual(code,401)
+        cookie=self.login()
+        headers={'Cookie':cookie,'Content-Type':'application/json'}
+        code,_,_=self.call('POST','/abc/xyz/api/reality/scan',payload,headers)
+        self.assertEqual(code,403)
+        _,_,body=self.call('GET','/abc/xyz/api/session',headers={'Cookie':cookie})
+        headers['X-MollRay-CSRF']=json.loads(body)['csrf']
+        with patch.object(self.module,'ask_agent',return_value={'ok':True,'results':[]}) as agent:
+            code,_,_=self.call('POST','/abc/xyz/api/reality/scan',payload,headers)
+            self.assertEqual(code,200)
+            agent.assert_called_once_with({'action':'reality_scan','mode':'custom','host':'example.com'})
     def test_reject_cross_origin(self):
         code,_,_=self.call('POST','/abc/xyz/',b'x',{'Origin':'https://malicious.invalid'})
         self.assertEqual(code,403)
