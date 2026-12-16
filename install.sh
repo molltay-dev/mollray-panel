@@ -50,7 +50,7 @@ fi
 read -rp 'Email для уведомлений Let’s Encrypt (обязателен): ' CERT_EMAIL
 [[ $CERT_EMAIL =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || fail 'Некорректный email.'
 read -rp 'Порт панели [20000-60000] (Enter — случайный): ' PANEL_PORT
-if [[ -z $PANEL_PORT ]]; then PANEL_PORT=$((20000 + (RANDOM * 32768 + RANDOM) % 40001)); fi
+if [[ -z $PANEL_PORT ]]; then PANEL_PORT=$((20000 + $(od -An -N4 -tu4 /dev/urandom) % 40001)); fi
 [[ $PANEL_PORT =~ ^[0-9]+$ ]] || fail 'Порт должен быть числом.'
 (( PANEL_PORT >= 20000 && PANEL_PORT <= 60000 )) || fail 'Порт должен быть 20000–60000.'
 if command -v ss >/dev/null && ss -ltnH | awk '{print $4}' | grep -Eq ":${PANEL_PORT}$"; then fail 'Порт занят.'; fi
