@@ -141,7 +141,31 @@ def telemt_apply(request):
         current = telemt_read()
         raw = current['content']
         for section, key, value in [('server', 'port', str(port)), ('censorship', 'tls_domain', json.dumps(domain)), ('access.users', 'hello', json.dumps(secret.lower()))]:
-            pattern = r'(?m)^\s*\[' + re.escape(section) + r'\][ \t]*(?:#.*)?
+            pattern = r'(?m)^[ \t]*\[' + re.escape(section) + r'\][ \t]*(?:#.*)?$'
+            match = re.search(pattern, raw)
+            if not match:
+                raise ActionError('Не найдена секция ' + section)
+            start = match.end()
+            end_match = re.search(r'(?m)^[ \t]*\[', raw[start:])
+            end = start + end_match.start() if end_match else len(raw)
+            body = raw[start:end]
+            body, count = re.subn(r'(?m)^[ \t]*' + key + r'[ \t]*=.*$', lambda m: key + ' = ' + value, body)
+            if not count:
+                body = '\n' + key + ' = ' + value + '\n' + body
+            raw = raw[:start] + body + raw[end:]
+        tomllib.loads(raw)
+        backup = make_backup(TELEMT_CONFIG, 'telemt')
+        atomic_write(TELEMT_CONFIG, raw.encode())
+        try:
+            run('systemctl', 'restart', 'telemt', timeout=20, check=True)
+            run('systemctl', 'is-active', 'telemt', check=True)
+        except ActionError:
+            atomic_write(TELEMT_CONFIG, current['content'].encode())
+            run('systemctl', 'restart', 'telemt')
+            raise ActionError('Telemt не запустился; конфигурация восстановлена.')
+    return {'ok': True, 'message': 'Telemt настроен и перезапущен.', 'backup': backup}
+
+def dispatch(request):
     if not isinstance(request, dict):
         raise ActionError('Некорректный запрос.')
     action = request.get('action')
