@@ -1,2 +1,23 @@
 <!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MollRay — Панель управления</title><link rel="stylesheet" href="style.css"><script defer src="app.js"></script></head><body><aside><div class="brand">◈ MollRay <small>CONTROL PANEL</small></div><div class="mode-picker"><label for="modeSwitch">РЕЖИМ ПАНЕЛИ</label><select id="modeSwitch"><option value="simple">⚡ Простой</option><option value="developer">⌘ Разработчик</option></select><p id="modeHint"></p></div><nav id="nav"></nav><footer>v0.1 · DEMO</footer></aside><main><header><div><small>РАБОЧЕЕ ПРОСТРАНСТВО</small><h1 id="title"></h1></div><span class="badge">● Локальный деморежим</span></header><div class="notice">Бэкенд не подключён. Все данные демонстрационные; изменения не влияют на сервер.</div><section id="view"></section></main><dialog id="modal"><form id="form"><h2 id="modalTitle"></h2><label>Название<input name="name" required maxlength="80"></label><label>Описание<input name="description" maxlength="160"></label><div class="actions"><button type="button" id="cancel">Отмена</button><button class="primary">Сохранить</button></div></form></dialog></body></html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MollRay — Developer</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <aside>
+    <div class="brand">◈ MollRay <small>DEVELOPER · MVP</small></div>
+    <div class="chip">● Локальный агент</div>
+    <nav id="nav"></nav>
+    <div class="sidebar-bottom"><a href="logout">Выйти из панели ↗</a><small>v0.2 · Developer preview</small></div>
+  </aside>
+  <main>
+    <header><div><div class="eyebrow">MOLLRAY / CONTROL CENTER</div><h1 id="title">Обзор</h1></div><button id="refresh">↻ Обновить</button></header>
+    <div id="alert" class="alert" role="status" hidden></div>
+    <section id="view" aria-live="polite"></section>
+  </main>
+</body>
+</html>
