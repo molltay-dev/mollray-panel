@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Privileged local agent. Only allowlisted operations over a group-owned Unix socket."""
 import json
+import re
+import tomllib
+import secrets
 import os
 import pathlib
 import grp
@@ -116,6 +119,194 @@ def status():
         state = run('systemctl', 'is-active', name, timeout=5)
         result[name] = state['message'].split('\n')[0] if state['message'] else 'unknown'
     return {'ok': True, 'services': result, 'xray_config_exists': XRAY_CONFIG.is_file(), 'site_exists': SITE_HTML.is_file()}
+
+TELEMT_CONFIG = pathlib.Path('/etc/telemt/telemt.toml')
+
+def telemt_read():
+    if not TELEMT_CONFIG.is_file():
+        raise ActionError('Telemt не установлен или конфигурация отсутствует.')
+    raw = TELEMT_CONFIG.read_text(encoding='utf-8')
+    data = tomllib.loads(raw)
+    return {'ok': True, 'content': raw, 'port': data.get('server', {}).get('port', 443), 'domain': data.get('censorship', {}).get('tls_domain', ''), 'users': data.get('access', {}).get('users', {})}
+
+def telemt_apply(request):
+    domain, port, secret = request.get('domain'), request.get('port'), request.get('secret')
+    if not isinstance(domain, str) or not re.fullmatch(r'[a-zA-Z0-9](?:[a-zA-Z0-9.-]{0,251}[a-zA-Z0-9])?', domain) or '.' not in domain:
+        raise ActionError('Некорректный TLS-домен.')
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ActionError('Некорректный порт.')
+    if not isinstance(secret, str) or not re.fullmatch(r'[0-9a-fA-F]{32}', secret):
+        raise ActionError('Секрет: 32 шестнадцатеричных символа.')
+    with LOCK:
+        current = telemt_read()
+        raw = current['content']
+        for section, key, value in [('server', 'port', str(port)), ('censorship', 'tls_domain', json.dumps(domain)), ('access.users', 'hello', json.dumps(secret.lower()))]:
+            pattern = r'(?m)^\s*\[' + re.escape(section) + r'\][ \t]*(?:#.*)?
+    if not isinstance(request, dict):
+        raise ActionError('Некорректный запрос.')
+    action = request.get('action')
+    if action == 'status': return status()
+    if action == 'telemt_read': return telemt_read()
+    if action == 'telemt_apply': return telemt_apply(request)
+    if action == 'xray_read':
+        if not XRAY_CONFIG.is_file(): raise ActionError('Конфиг Xray не найден.')
+        return {'ok': True, 'content': XRAY_CONFIG.read_text(encoding='utf-8')}
+    if action == 'xray_validate': return validate_xray(request.get('content'))
+    if action == 'xray_apply': return apply_xray(request.get('content'))
+    if action == 'site_read':
+        if not SITE_HTML.is_file(): raise ActionError('HTML сайта не найден.')
+        return {'ok': True, 'content': SITE_HTML.read_text(encoding='utf-8')}
+    if action == 'site_write': return update_site(request.get('content'))
+    if action == 'nginx_test': return run('nginx', '-t', timeout=10)
+    if action == 'service':
+        name, operation = request.get('name'), request.get('operation')
+        if name not in SERVICES: raise ActionError('Служба не разрешена.')
+        if operation not in ('start', 'stop', 'restart', 'reload'): raise ActionError('Действие не разрешено.')
+        if name == 'nginx' and operation != 'reload': raise ActionError('Nginx: разрешена только перезагрузка конфигурации.')
+        if name == 'nginx':
+            check = run('nginx', '-t', timeout=10)
+            if not check['ok']: raise ActionError(check['message'])
+        result = run('systemctl', operation, name, timeout=25)
+        if result['ok'] and name != 'nginx' and operation == 'start':
+            run('systemctl', 'enable', name, timeout=10)
+        return result
+    if action == 'logs':
+        name = request.get('name')
+        if name not in SERVICES and name not in ('mollray-panel', 'mollray-agent'):
+            raise ActionError('Журнал не разрешён.')
+        result = run('journalctl', '-u', name, '-n', '75', '--no-pager', '--output=short-iso', timeout=10)
+        return {'ok': result['ok'], 'content': result['message'][-18000:]}
+    raise ActionError('Неизвестная операция.')
+
+class Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.connection.settimeout(35)
+        raw = self.rfile.readline(MAX_BYTES + 1)
+        if not raw or len(raw) > MAX_BYTES:
+            reply = {'ok': False, 'error': 'Недопустимый размер запроса.'}
+        else:
+            try:
+                reply = dispatch(json.loads(raw))
+            except (ActionError, ValueError, UnicodeError, OSError) as error:
+                reply = {'ok': False, 'error': str(error)[:2000]}
+            except Exception as error:
+                print('Agent unexpected error:', repr(error), flush=True)
+                reply = {'ok': False, 'error': 'Внутренняя ошибка агента.'}
+        self.wfile.write(json.dumps(reply, ensure_ascii=False).encode('utf-8') + b'\n')
+
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+def main():
+    SOCKET.parent.mkdir(parents=True, exist_ok=True)
+    SOCKET.unlink(missing_ok=True)
+    old_umask = os.umask(0o117)
+    try:
+        with Server(str(SOCKET), Handler) as server:
+            group = grp.getgrnam('mollray').gr_gid
+            os.chown(SOCKET, 0, group)
+            os.chmod(SOCKET, 0o660)
+            print('MollRay agent ready', flush=True)
+            server.serve_forever()
+    finally:
+        os.umask(old_umask)
+        SOCKET.unlink(missing_ok=True)
+
+if __name__ == '__main__':
+    main()
+
+            match = re.search(pattern, raw)
+            if not match:
+                raise ActionError('Не найдена секция ' + section)
+            start = match.end()
+            end_match = re.search(r'(?m)^\s*\[', raw[start:])
+            end = start + end_match.start() if end_match else len(raw)
+            body = raw[start:end]
+            body, count = re.subn(r'(?m)^[ \t]*' + key + r'[ \t]*=.*
+    if not isinstance(request, dict):
+        raise ActionError('Некорректный запрос.')
+    action = request.get('action')
+    if action == 'status': return status()
+    if action == 'xray_read':
+        if not XRAY_CONFIG.is_file(): raise ActionError('Конфиг Xray не найден.')
+        return {'ok': True, 'content': XRAY_CONFIG.read_text(encoding='utf-8')}
+    if action == 'xray_validate': return validate_xray(request.get('content'))
+    if action == 'xray_apply': return apply_xray(request.get('content'))
+    if action == 'site_read':
+        if not SITE_HTML.is_file(): raise ActionError('HTML сайта не найден.')
+        return {'ok': True, 'content': SITE_HTML.read_text(encoding='utf-8')}
+    if action == 'site_write': return update_site(request.get('content'))
+    if action == 'nginx_test': return run('nginx', '-t', timeout=10)
+    if action == 'service':
+        name, operation = request.get('name'), request.get('operation')
+        if name not in SERVICES: raise ActionError('Служба не разрешена.')
+        if operation not in ('start', 'stop', 'restart', 'reload'): raise ActionError('Действие не разрешено.')
+        if name == 'nginx' and operation != 'reload': raise ActionError('Nginx: разрешена только перезагрузка конфигурации.')
+        if name == 'nginx':
+            check = run('nginx', '-t', timeout=10)
+            if not check['ok']: raise ActionError(check['message'])
+        result = run('systemctl', operation, name, timeout=25)
+        if result['ok'] and name != 'nginx' and operation == 'start':
+            run('systemctl', 'enable', name, timeout=10)
+        return result
+    if action == 'logs':
+        name = request.get('name')
+        if name not in SERVICES and name not in ('mollray-panel', 'mollray-agent'):
+            raise ActionError('Журнал не разрешён.')
+        result = run('journalctl', '-u', name, '-n', '75', '--no-pager', '--output=short-iso', timeout=10)
+        return {'ok': result['ok'], 'content': result['message'][-18000:]}
+    raise ActionError('Неизвестная операция.')
+
+class Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.connection.settimeout(35)
+        raw = self.rfile.readline(MAX_BYTES + 1)
+        if not raw or len(raw) > MAX_BYTES:
+            reply = {'ok': False, 'error': 'Недопустимый размер запроса.'}
+        else:
+            try:
+                reply = dispatch(json.loads(raw))
+            except (ActionError, ValueError, UnicodeError, OSError) as error:
+                reply = {'ok': False, 'error': str(error)[:2000]}
+            except Exception as error:
+                print('Agent unexpected error:', repr(error), flush=True)
+                reply = {'ok': False, 'error': 'Внутренняя ошибка агента.'}
+        self.wfile.write(json.dumps(reply, ensure_ascii=False).encode('utf-8') + b'\n')
+
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+def main():
+    SOCKET.parent.mkdir(parents=True, exist_ok=True)
+    SOCKET.unlink(missing_ok=True)
+    old_umask = os.umask(0o117)
+    try:
+        with Server(str(SOCKET), Handler) as server:
+            group = grp.getgrnam('mollray').gr_gid
+            os.chown(SOCKET, 0, group)
+            os.chmod(SOCKET, 0o660)
+            print('MollRay agent ready', flush=True)
+            server.serve_forever()
+    finally:
+        os.umask(old_umask)
+        SOCKET.unlink(missing_ok=True)
+
+if __name__ == '__main__':
+    main()
+, key + ' = ' + value, body)
+            if not count: body = '\n' + key + ' = ' + value + '\n' + body
+            raw = raw[:start] + body + raw[end:]
+        tomllib.loads(raw)
+        backup = make_backup(TELEMT_CONFIG, 'telemt')
+        atomic_write(TELEMT_CONFIG, raw.encode())
+        try:
+            run('systemctl', 'restart', 'telemt', timeout=20, check=True)
+            run('systemctl', 'is-active', 'telemt', check=True)
+        except ActionError:
+            atomic_write(TELEMT_CONFIG, current['content'].encode())
+            run('systemctl', 'restart', 'telemt')
+            raise ActionError('Telemt не запустился; конфигурация восстановлена.')
+    return {'ok': True, 'message': 'Telemt настроен и перезапущен.', 'backup': backup}
 
 def dispatch(request):
     if not isinstance(request, dict):
