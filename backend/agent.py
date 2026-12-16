@@ -292,7 +292,7 @@ def reality_keys(request):
         if ':' in line:
             k, v = line.split(':', 1)
             values[k.lower().replace(' ', '')] = v.strip()
-    public = values.get('publickey') or values.get('password')
+    public = values.get('publickey') or values.get('password(publickey)') or values.get('password')
     if not public:
         raise ActionError('Не удалось прочитать публичный ключ Xray.')
     if private is not None:
