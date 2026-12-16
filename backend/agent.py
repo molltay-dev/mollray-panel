@@ -9,6 +9,7 @@ import ssl
 import os
 import pathlib
 import grp
+import sys
 import shutil
 import socketserver
 import stat
@@ -167,6 +168,83 @@ def telemt_apply(request):
             raise ActionError('Telemt не запустился; конфигурация восстановлена.')
     return {'ok': True, 'message': 'Telemt настроен и перезапущен.', 'backup': backup}
 
+CERT_LIVE = pathlib.Path('/etc/letsencrypt/live')
+XRAY_TLS = pathlib.Path('/etc/mollray-xray-tls')
+CERT_HOOK = pathlib.Path('/etc/letsencrypt/renewal-hooks/deploy/mollray-xray')
+
+def certificate_names():
+    result = []
+    for path in sorted(CERT_LIVE.glob('*')):
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}', path.name):
+            continue
+        if not (path / 'fullchain.pem').is_file() or not (path / 'privkey.pem').is_file():
+            continue
+        info = run('openssl', 'x509', '-in', str(path / 'fullchain.pem'), '-noout', '-enddate', '-ext', 'subjectAltName', timeout=5)
+        if not info['ok']:
+            continue
+        domains = re.findall(r'DNS:([^,\s]+)', info['message'])
+        result.append({'name': path.name, 'domains': domains, 'expires': next((x.partition('=')[2] for x in info['message'].splitlines() if x.startswith('notAfter=')), '')})
+    return {'ok': True, 'certificates': result}
+
+def xray_cert_group():
+    user = run('systemctl', 'show', '-p', 'User', '--value', 'xray.service', check=True)['message'].strip()
+    if user in ('', 'root'):
+        return 0
+    if user != 'xray':
+        raise ActionError('Автоматическое копирование ключа разрешено только для отдельного пользователя xray или root.')
+    group = run('systemctl', 'show', '-p', 'Group', '--value', 'xray.service', check=True)['message'].strip()
+    if group not in ('', 'xray'):
+        raise ActionError('Для автонастройки TLS требуется группа xray.')
+    return grp.getgrnam('xray').gr_gid
+
+def write_protected(path, data, gid, mode):
+    fd, filename = tempfile.mkstemp(prefix='.mollray-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chown(filename, 0, gid)
+        os.chmod(filename, mode)
+        os.replace(filename, path)
+    finally:
+        if os.path.exists(filename):
+            os.unlink(filename)
+
+def prepare_certificate(name, install_hook=True):
+    if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}', name):
+        raise ActionError('Некорректное имя сертификата.')
+    source = CERT_LIVE / name
+    if not (source / 'fullchain.pem').is_file() or not (source / 'privkey.pem').is_file():
+        raise ActionError('Сертификат не найден.')
+    gid = xray_cert_group()
+    destination = XRAY_TLS / name
+    for folder in (XRAY_TLS, destination):
+        if folder.is_symlink():
+            raise ActionError('Недопустимый каталог TLS.')
+        folder.mkdir(exist_ok=True, mode=0o750)
+        os.chown(folder, 0, gid)
+        os.chmod(folder, 0o750)
+    for file in ('fullchain.pem', 'privkey.pem'):
+        write_protected(destination / file, (source / file).read_bytes(), gid, 0o640)
+    if install_hook:
+        CERT_HOOK.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+        write_protected(CERT_HOOK, b'#!/bin/sh\nexec /usr/bin/python3 /opt/mollray/agent.py --renew-certificates\n', 0, 0o755)
+    return {'ok': True, 'certificateFile': str(destination / 'fullchain.pem'), 'keyFile': str(destination / 'privkey.pem'), 'message': 'Сертификат скопирован с закрытыми правами для Xray. Обновление Certbot подключено.'}
+
+def renew_certificates():
+    if not XRAY_TLS.is_dir():
+        return
+    renewed = os.environ.get('RENEWED_LINEAGE')
+    if not renewed:
+        return
+    name = pathlib.Path(renewed).name
+    if not (XRAY_TLS / name).is_dir():
+        return
+    prepare_certificate(name, install_hook=False)
+    if run('systemctl', 'is-active', 'xray.service')['ok']:
+        run('systemctl', 'restart', 'xray.service', timeout=20, check=True)
+
 def reality_keys(request):
     binary = shutil.which('xray') or '/usr/local/bin/xray'
     private = request.get('privateKey')
@@ -208,6 +286,9 @@ def dispatch(request):
         raise ActionError('Некорректный запрос.')
     action = request.get('action')
     if action == 'status': return status()
+    if action == 'certificates': return certificate_names()
+    if action == 'certificate_prepare':
+        with LOCK: return prepare_certificate(request.get('name'))
     if action == 'reality_generate': return reality_keys({})
     if action == 'reality_public': return reality_keys(request)
     if action == 'telemt_read': return telemt_read()
@@ -277,4 +358,7 @@ def main():
         SOCKET.unlink(missing_ok=True)
 
 if __name__ == '__main__':
-    main()
+    if sys.argv[1:] == ['--renew-certificates']:
+        renew_certificates()
+    else:
+        main()
