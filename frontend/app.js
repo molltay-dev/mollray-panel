@@ -154,7 +154,10 @@ async function inbounds(){
  securityFields.replaceChildren();const mode=sec.value,base=securityDrafts[mode]||clone(stream[mode+'Settings']||{});
  if(mode==='tls'){
  const domain=field(securityFields,'SNI',base.serverName||location.hostname),cert=field(securityFields,'Сертификат',base.certificates?.[0]?.certificateFile||''),key=field(securityFields,'Ключ',base.certificates?.[0]?.keyFile||''),alpn=field(securityFields,'ALPN через запятую',(base.alpn||['h2','http/1.1']).join(','));
- securityFields.append(button('Сертификат панели',()=>{domain.value=location.hostname;cert.value='/etc/letsencrypt/live/'+location.hostname+'/fullchain.pem';key.value='/etc/letsencrypt/live/'+location.hostname+'/privkey.pem'}));
+ const certPicker=field(securityFields,'Сертификаты VPS','',['']);
+ const loaded=button('Загрузить сертификаты',async()=>{const result=await act(()=>request('certificates'));if(!result)return;certPicker.replaceChildren();for(const item of result.certificates){const option=create('option',item.name+' ('+item.expires+')');option.value=item.name;option.dataset.sni=item.domains[0]||item.name;certPicker.append(option)}if(Array.from(certPicker.options).some(o=>o.value===location.hostname))certPicker.value=location.hostname;if(!result.certificates.length)flash('Сертификаты Certbot не найдены.',true)});
+ const prepare=button('Подставить выбранный',async()=>{if(!certPicker.value){flash('Сначала загрузите и выберите сертификат.',true);return}const result=await act(()=>request('certificate/prepare','POST',{name:certPicker.value}));if(result){domain.value=certPicker.selectedOptions[0]?.dataset.sni||certPicker.value;cert.value=result.certificateFile;key.value=result.keyFile}});
+ securityFields.append(loaded,prepare);
  readSecurity=()=>({...base,serverName:domain.value,alpn:alpn.value.split(',').map(x=>x.trim()).filter(Boolean),certificates:[{...base.certificates?.[0],certificateFile:cert.value,keyFile:key.value},...(base.certificates||[]).slice(1)]});return
  }
  if(mode==='reality'){
