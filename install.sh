@@ -11,6 +11,7 @@ CONFIG_DIR=/etc/mollray
 WEB_DIR=/var/www/mollray
 NGINX_SITE=/etc/nginx/sites-available/mollray.conf
 SERVICE_FILE=/etc/systemd/system/mollray-panel.service
+AGENT_SERVICE=/etc/systemd/system/mollray-agent.service
 PANEL_ENV="$CONFIG_DIR/panel.env"
 PANEL_PASS="$CONFIG_DIR/admin-password"
 
@@ -62,6 +63,7 @@ log 'Обновление репозиториев и установка Nginx, 
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nginx certbot curl ca-certificates python3 openssl iproute2 tar unzip
 command -v python3 >/dev/null || fail 'Python не найден.'
+if ss -ltnH | awk '{print $4}' | grep -Eq ":${PANEL_PORT}$"; then fail 'Порт панели занят.'; fi
 
 # Validate web server configuration before touching it.
 if [[ -f /etc/nginx/sites-enabled/default ]]; then
@@ -146,7 +148,8 @@ printf '%s\n' "$PANEL_PASSWORD" > "$PANEL_PASS"
 chmod 0600 "$PANEL_PASS"
 
 curl -fsSL --retry 3 https://raw.githubusercontent.com/molltay-dev/mollray-panel/main/backend/server.py -o "$APP_DIR/server.py"
-chmod 0755 "$APP_DIR/server.py"
+curl -fsSL --retry 3 https://raw.githubusercontent.com/molltay-dev/mollray-panel/main/backend/agent.py -o "$APP_DIR/agent.py"
+chmod 0755 "$APP_DIR/server.py" "$APP_DIR/agent.py"
 if ! id mollray >/dev/null 2>&1; then
   useradd --system --user-group --no-create-home --shell /usr/sbin/nologin mollray
 fi
@@ -178,7 +181,28 @@ RestrictAddressFamilies=AF_INET AF_UNIX
 [Install]
 WantedBy=multi-user.target
 SERVICE
+cat > "$AGENT_SERVICE" <<SERVICE
+[Unit]
+Description=MollRay allowlisted privileged local agent
+After=local-fs.target
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 $APP_DIR/agent.py
+User=root
+Group=root
+RuntimeDirectory=mollray
+RuntimeDirectoryMode=0755
+UMask=0077
+Restart=on-failure
+RestartSec=3
+PrivateTmp=true
+ProtectHome=true
+NoNewPrivileges=true
+[Install]
+WantedBy=multi-user.target
+SERVICE
 systemctl daemon-reload
+systemctl enable --now mollray-agent
 systemctl enable --now mollray-panel
 
 # Panel is only reachable by nginx on selected public port, TLS enabled.
@@ -219,7 +243,7 @@ server {
     location ^~ $PANEL_PATH {
         proxy_pass http://127.0.0.1:$PANEL_PORT;
         proxy_http_version 1.1;
-        proxy_set_header Host \$host;
+        proxy_set_header Host \$http_host;
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_connect_timeout 3s;
@@ -236,6 +260,8 @@ PY
 sed -i "s/^MOLLRAY_PANEL_PORT=.*/MOLLRAY_PANEL_PORT=$BACKEND_PORT/" "$PANEL_ENV"
 sed -i "s|proxy_pass http://127.0.0.1:$PANEL_PORT;|proxy_pass http://127.0.0.1:$BACKEND_PORT;|" "$NGINX_SITE"
 systemctl restart mollray-panel
+systemctl is-active --quiet mollray-agent || fail 'Агент не запустился. Проверьте: journalctl -u mollray-agent -n 50'
+systemctl is-active --quiet mollray-panel || fail 'Панель не запустилась. Проверьте: journalctl -u mollray-panel -n 50'
 nginx -t
 systemctl reload nginx
 install -d -m 0755 /etc/letsencrypt/renewal-hooks/deploy
@@ -249,4 +275,4 @@ log 'Установка завершена.'
 printf '\nАдрес: https://%s:%s%s\nЛогин: %s\nПароль: %s\n' "$DOMAIN" "$PANEL_PORT" "$PANEL_PATH" "$PANEL_LOGIN" "$PANEL_PASSWORD"
 printf '\nУчётные данные сохранены на VPS: %s и %s (root-only).\n' "$PANEL_ENV" "$PANEL_PASS"
 printf 'Важно: для доступа нужен TCP %s, для сайта 80/443. На CDN нестандартный порт может не проксироваться.\n' "$PANEL_PORT"
-printf 'Xray/Telemt установлены, но не активированы: настройка подключений появится в следующих версиях UI.\n'
+printf 'Xray/Telemt установлены и исходно остановлены. Управлять службами и Xray JSON можно через Developer UI.\n'
