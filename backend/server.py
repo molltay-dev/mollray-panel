@@ -15,6 +15,9 @@ import socketserver
 import threading
 import time
 import urllib.parse
+import urllib.request
+import metrics
+import subscriptions
 
 LOGIN = os.environ['MOLLRAY_PANEL_LOGIN']
 SALT_HEX, KEY_HEX = os.environ['MOLLRAY_PANEL_HASH'].split(':', 1)
@@ -22,6 +25,7 @@ SALT = bytes.fromhex(SALT_HEX)
 PASSWORD_KEY = bytes.fromhex(KEY_HEX)
 BASE = os.environ['MOLLRAY_PANEL_PATH']
 PORT = int(os.environ['MOLLRAY_PANEL_PORT'])
+SITE_DOMAIN = os.environ.get('MOLLRAY_SITE_DOMAIN','')
 ROOT = pathlib.Path('/opt/mollray/frontend')
 AGENT_SOCKET = '/run/mollray/agent.sock'
 SESSIONS = {}
@@ -49,6 +53,46 @@ def ask_agent(payload):
     except (OSError, ValueError) as error:
         raise AgentError(f'Агент не отвечает: {type(error).__name__}') from error
 
+def encrypted_subscription(request):
+    record=next((r for r in subscriptions.load() if r['id']==request.get('id')),None)
+    if not record or not record.get('enabled',True) or not record.get('feed'):
+        raise ValueError('Подписка отсутствует или отключена.')
+    if not SITE_DOMAIN or not SITE_DOMAIN.isascii() or any(c in SITE_DOMAIN for c in '/:@?#'):
+        raise ValueError('Не настроен публичный домен.')
+    url='https://'+SITE_DOMAIN+record['path']
+    provider=request.get('provider')
+    if provider=='incy':
+        from incy_link_encoder import encrypt_link
+        return {'ok':True,'link':encrypt_link(url,name=record['name'])}
+    if provider!='happ' or request.get('consent') is not True:
+        raise ValueError('Для Happ нужно подтвердить передачу URL официальному сервису.')
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self,*args,**kwargs):
+            return None
+    req=urllib.request.Request('https://crypto.happ.su/api-v2.php',
+        data=json.dumps({'url':url}).encode(),headers={'Content-Type':'application/json','User-Agent':'MollRay'},method='POST')
+    try:
+        # Only the selected public subscription URL is sent; never keys or admin URL.
+        with urllib.request.build_opener(NoRedirect()).open(req,timeout=12) as response:
+            raw=response.read(32769)
+        if len(raw)>32768: raise ValueError()
+        data=raw.decode().strip()
+        try: data=json.loads(data)
+        except ValueError: pass
+        def links(value):
+            if isinstance(value,str):
+                if value.startswith('happ://crypt5/') and len(value)<=8192 and not any(c.isspace() for c in value):
+                    yield value
+            elif isinstance(value,dict):
+                for v in value.values(): yield from links(v)
+            elif isinstance(value,list):
+                for v in value: yield from links(v)
+        link=next(links(data),None)
+        if not link: raise ValueError()
+        return {'ok':True,'link':link}
+    except (OSError,ValueError,RecursionError) as error:
+        raise ValueError('Сервис Happ не вернул корректную crypt5-ссылку.') from error
+
 def get_session(cookie_header):
     cookie = http.cookies.SimpleCookie()
     try: cookie.load(cookie_header or '')
@@ -74,7 +118,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header(k, v)
         for k, v in (extra or {}).items(): self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != 'HEAD': self.wfile.write(body)
     def jsend(self, code, data):
         self.respond(code, json.dumps(data, ensure_ascii=False).encode('utf-8'), 'application/json; charset=utf-8')
     def session(self):
@@ -83,7 +127,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pathname = urllib.parse.urlsplit(self.path).path
         if not pathname.startswith(BASE): return None
         return pathname[len(BASE):]
+    def public_feed(self):
+        # This marker is overwritten by nginx in the dedicated public named
+        # location. It always disables all administrative routing.
+        path=urllib.parse.urlsplit(self.path).path
+        if not path.isascii():
+            return self.respond(404,b'Not found','text/plain; charset=utf-8')
+        try: record=subscriptions.find_public(path)
+        except (OSError,ValueError):
+            return self.respond(503,b'Unavailable','text/plain; charset=utf-8')
+        if not record: return self.respond(404,b'Not found','text/plain; charset=utf-8')
+        title='base64:'+base64.b64encode(record['name'].encode()).decode()
+        return self.respond(200,record['feed'].encode('ascii'),'text/plain; charset=utf-8',
+                            {'profile-title':title,'profile-update-interval':'12','subscription-userinfo':'0'})
+    def do_HEAD(self):
+        if self.headers.get('X-MollRay-Public')=='1': return self.public_feed()
+        return self.respond(404,b'Not found','text/plain; charset=utf-8')
     def do_GET(self):
+        if self.headers.get('X-MollRay-Public')=='1': return self.public_feed()
         suffix = self.route()
         if suffix is None: return self.respond(404, b'Not found', 'text/plain; charset=utf-8')
         session = self.session()
@@ -91,8 +152,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not session: return self.jsend(401, {'ok': False, 'error': 'Нужна авторизация.'})
             route = suffix[4:]
             if route == 'session': return self.jsend(200, {'ok': True, 'csrf': session['csrf']})
+            if route == 'metrics':
+                try: return self.jsend(200,metrics.sample())
+                except (OSError,ValueError,KeyError) as error: return self.jsend(503,{'ok':False,'error':'Не удалось прочитать метрики Linux.'})
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-            params = {'certificates': {'action': 'certificates'}, 'telemt': {'action': 'telemt_read'}, 'status': {'action': 'status'}, 'xray': {'action': 'xray_read'}, 'site': {'action': 'site_read'}, 'logs': {'action': 'logs', 'name': query.get('service', ['xray'])[0]}}
+            params = {'subscriptions': {'action':'subscriptions_list'}, 'update/check': {'action':'update_check'}, 'update/status': {'action':'update_status'}, 'certificates': {'action': 'certificates'}, 'telemt': {'action': 'telemt_read'}, 'status': {'action': 'status'}, 'xray': {'action': 'xray_read'}, 'site': {'action': 'site_read'}, 'logs': {'action': 'logs', 'name': query.get('service', ['xray'])[0]}}
             if route not in params: return self.jsend(404, {'ok': False, 'error': 'Адрес не найден.'})
             try: result = ask_agent(params[route])
             except AgentError as error: return self.jsend(503, {'ok': False, 'error': str(error)})
@@ -134,6 +198,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         host = self.headers.get('Host', '')
         return origin == 'https://' + host
     def do_POST(self):
+        if self.headers.get('X-MollRay-Public')=='1': return self.respond(404,b'Not found','text/plain; charset=utf-8')
         suffix = self.route()
         if suffix is None: return self.respond(404, b'Not found', 'text/plain; charset=utf-8')
         if not self.same_origin(): return self.jsend(403, {'ok': False, 'error': 'Проверка Origin не пройдена.'})
@@ -175,6 +240,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not isinstance(request, dict): raise ValueError('Ожидался JSON-объект.')
         except (ValueError, UnicodeError) as error:
             return self.jsend(400, {'ok': False, 'error': str(error)})
+        if suffix == 'api/subscription/crypto':
+            try: return self.jsend(200,encrypted_subscription(request))
+            except (ValueError,OSError) as error: return self.jsend(400,{'ok':False,'error':str(error)})
+            except ImportError: return self.jsend(503,{'ok':False,'error':'Не установлен официальный кодировщик INCY или python3-cryptography.'})
         if suffix == 'api/qr':
             value = request.get('value')
             if not isinstance(value, str) or not value or len(value.encode('utf-8')) > 1800:
@@ -190,10 +259,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.jsend(503, {'ok': False, 'error': 'Для QR-кодов установите python3-qrcode на VPS.'})
             except qrcode.exceptions.DataOverflowError:
                 return self.jsend(400, {'ok': False, 'error': 'Ссылка слишком длинная для QR.'})
-        paths = {'certificate/prepare': 'certificate_prepare', 'reality/generate': 'reality_generate', 'reality/scan': 'reality_scan', 'reality/keypair': 'reality_keypair', 'reality/public': 'reality_public', 'telemt/apply': 'telemt_apply', 'xray/validate': 'xray_validate', 'xray/apply': 'xray_apply', 'site/save': 'site_write', 'nginx/test': 'nginx_test', 'service': 'service'}
+        paths = {'subscription/save': 'subscription_save', 'update/start': 'update_start', 'certificate/prepare': 'certificate_prepare', 'reality/generate': 'reality_generate', 'reality/scan': 'reality_scan', 'reality/keypair': 'reality_keypair', 'reality/public': 'reality_public', 'telemt/apply': 'telemt_apply', 'xray/validate': 'xray_validate', 'xray/apply': 'xray_apply', 'site/save': 'site_write', 'nginx/test': 'nginx_test', 'service': 'service'}
         action = paths.get(suffix[4:])
         if not action: return self.jsend(404, {'ok': False, 'error': 'Операция не найдена.'})
         payload = {'action': action}
+        if action == 'subscription_save':
+            for key in ('operation','id','name','path','tags','enabled'):
+                if key in request: payload[key]=request[key]
+        if action == 'update_start': payload['sha']=request.get('sha')
         if action == 'reality_public': payload['privateKey'] = request.get('privateKey')
         if action == 'reality_scan':
             payload['mode'] = request.get('mode', 'auto')
