@@ -194,10 +194,43 @@ async function inbounds(){
  }catch(e){view.replaceChildren(create('div',e.message,'notice'))}
 }
 async function telemt(){
- const view=root();try{const data=await request('telemt');const box=create('section',undefined,'box');box.append(create('h2','MTProto / Telemt'),create('p','TLS-домен маскировки и адрес подключения — разные параметры. Изменения применяются к установленному Telemt.','muted'));
- const grid=create('div',undefined,'grid2');box.append(grid);const domain=field(grid,'TLS-домен маскировки',data.domain),port=field(grid,'Порт',data.port,null,'number'),secret=field(grid,'Секрет пользователя hello',data.users.hello||''),host=field(grid,'Публичный адрес VPS',location.hostname);
- const link=create('input');link.readOnly=true;link.className='full';const update=()=>{const encoded=Array.from(new TextEncoder().encode(domain.value),b=>b.toString(16).padStart(2,'0')).join('');link.value='tg://proxy?server='+encodeURIComponent(host.value)+'&port='+encodeURIComponent(port.value)+'&secret=ee'+secret.value+encoded};for(const f of [domain,port,secret,host])f.oninput=update;update();
- box.append(button('Новый секрет',()=>{secret.value=hexSecret();update()}),create('h3','Ссылка подключения (по текущим полям)'),link,button('Копировать',()=>navigator.clipboard.writeText(link.value).catch(e=>flash(e.message,true))),button('Сохранить и перезапустить',async()=>{if(confirm('Применить настройки Telemt?'))await act(()=>request('telemt/apply','POST',{domain:domain.value,port:Number(port.value),secret:secret.value}))},'primary'));view.replaceChildren(box);
+ const view=root();
+ try{
+ const data=await request('telemt'),box=create('section',undefined,'box'),grid=create('div',undefined,'grid2');
+ box.append(create('h2','MTProto / Telemt'),grid);
+ const domain=field(grid,'TLS-домен маскировки',data.domain),port=field(grid,'Порт',data.port,null,'number'),host=field(grid,'Адрес подключения (для экспорта)',location.hostname);
+ const rows=create('div'),records=Object.entries(data.users).map(([name,secret])=>({name,secret}));
+ let dirty=false;
+ leaveGuard=()=>!dirty||confirm('Покинуть страницу без сохранения настроек Telemt?');
+ function linkFor(record){
+ const encoded=Array.from(new TextEncoder().encode(domain.value),b=>b.toString(16).padStart(2,'0')).join('');
+ return 'tg://proxy?server='+encodeURIComponent(host.value)+'&port='+encodeURIComponent(port.value)+'&secret=ee'+record.secret+encoded;
+ }
+ for(const f of [domain,port])f.oninput=()=>dirty=true;
+ function draw(){
+ rows.replaceChildren();
+ const table=create('table',undefined,'inbound-table'),head=create('tr');
+ for(const label of ['Пользователь','Секрет','Действия'])head.append(create('th',label));
+ table.append(head);
+ for(const [i,record] of records.entries()){
+ const row=create('tr'),nameCell=create('td'),secretCell=create('td'),actions=create('td');
+ const name=field(nameCell,'',record.name),secret=field(secretCell,'',record.secret);
+ name.oninput=()=>{record.name=name.value;dirty=true};secret.oninput=()=>{record.secret=secret.value;dirty=true};
+ actions.append(button('Новый секрет',()=>{if(confirm('Изменить секрет пользователя? Старые ссылки перестанут работать после сохранения.')){record.secret=hexSecret();dirty=true;draw()}}),button('Ссылка',()=>{const link=linkFor(record),panel=create('section',undefined,'box'),input=create('textarea',undefined,'link');input.value=link;input.readOnly=true;
+ panel.append(create('h3',record.name),input,button('Копировать',()=>navigator.clipboard.writeText(link).catch(e=>flash(e.message,true))),button('Закрыть',()=>panel.remove()));view.append(panel);panel.scrollIntoView()}),button('Удалить',()=>{if(confirm('Удалить пользователя?')){records.splice(i,1);dirty=true;draw()}},'danger'));
+ row.append(nameCell,secretCell,actions);table.append(row)
+ }
+ rows.append(table);
+ }
+ box.append(create('h3','Пользователи'),rows,button('+ Добавить',()=>{let i=1;while(records.some(r=>r.name==='user'+i))i++;records.push({name:'user'+i,secret:hexSecret()});dirty=true;draw()}),button('Сохранить и перезапустить',async()=>{
+ const users=Object.create(null);
+ for(const r of records){if(!/^[A-Za-z0-9_-]{1,64}$/.test(r.name)||!/^[0-9a-f]{32}$/i.test(r.secret)||Object.hasOwn(users,r.name)){flash('Проверьте имена и секреты пользователей.',true);return}users[r.name]=r.secret}
+ if(!records.length){flash('Нужен хотя бы один пользователь.',true);return}
+ if(!confirm('Сохранить настройки Telemt и перезапустить службу?'))return;
+ const result=await act(()=>request('telemt/apply','POST',{domain:domain.value,port:Number(port.value),users}));
+ if(result)dirty=false;
+ },'primary'));
+ draw();view.replaceChildren(box);
  }catch(e){view.replaceChildren(create('div',e.message,'notice'))}
 }
 
