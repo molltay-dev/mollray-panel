@@ -14,6 +14,13 @@ jobs:
         run: |
           python3 -m pip install qrcode==8.2
           npm install --no-save --ignore-scripts jsdom@26.1.0
+      - name: Download pinned Xray integration binary
+        run: |
+          curl -fsSL --retry 3 https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip -o "$RUNNER_TEMP/xray.zip"
+          echo "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82  $RUNNER_TEMP/xray.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/xray.zip" xray -d "$RUNNER_TEMP/xray"
+          chmod +x "$RUNNER_TEMP/xray/xray"
+          echo "MOLLRAY_TEST_XRAY=$RUNNER_TEMP/xray/xray" >> "$GITHUB_ENV"
       - name: Test Python backend
         run: |
           python3 -m compileall -q backend

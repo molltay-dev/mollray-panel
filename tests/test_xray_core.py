@@ -1,0 +1,61 @@
+"""Optional integration tests against the actual pinned Xray release."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from test_mvp import load
+
+XRAY = os.environ.get('MOLLRAY_TEST_XRAY')
+
+@unittest.skipUnless(XRAY, 'Pinned Xray integration binary not supplied')
+class XrayCoreMatrixTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.agent = load('backend/agent.py','mollray_core_agent')
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.temp.cleanup)
+        cls.root = Path(cls.temp.name)
+        cls.cert = cls.root / 'cert.pem'
+        cls.key = cls.root / 'key.pem'
+        subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes',
+                        '-days','1','-subj','/CN=example.com','-keyout',str(cls.key),
+                        '-out',str(cls.cert)],check=True,capture_output=True,timeout=10)
+        with patch.object(cls.agent.shutil,'which',return_value=XRAY):
+            cls.keys = cls.agent.reality_keys({})
+
+    def test_real_key_derivation(self):
+        with patch.object(self.agent.shutil,'which',return_value=XRAY):
+            result=self.agent.reality_keys({'privateKey':self.keys['privateKey']})
+        self.assertEqual(result['publicKey'],self.keys['publicKey'])
+
+    def test_transport_security_matrix_with_real_core(self):
+        transports = {
+            'tcp':{},
+            'raw':{},
+            'kcp':{'kcpSettings':{'mtu':1350,'tti':50,'uplinkCapacity':5,'downlinkCapacity':20,'cwndMultiplier':1,'maxSendingWindow':2097152}},
+            'ws':{'wsSettings':{'path':'/test'}},
+            'grpc':{'grpcSettings':{'serviceName':'test','multiMode':False}},
+            'xhttp':{'xhttpSettings':{'path':'/test','mode':'auto'}},
+            'httpupgrade':{'httpupgradeSettings':{'path':'/test'}},
+        }
+        for network, transport in transports.items():
+            for security in ('none','tls','reality'):
+                expected=security!='reality' or network in self.agent.REALITY_NETWORKS
+                stream={'network':network,'security':security,**transport}
+                if security=='tls':
+                    stream['tlsSettings']={'certificates':[{'certificateFile':str(self.cert),'keyFile':str(self.key)}]}
+                if security=='reality':
+                    stream['realitySettings']={'target':'example.com:443','serverNames':['example.com'],
+                                               'privateKey':self.keys['privateKey'],'shortIds':[self.keys['shortId']]}
+                config={'inbounds':[{'tag':'test','listen':'127.0.0.1','port':28443,'protocol':'vless',
+                        'settings':{'decryption':'none','clients':[{'id':'00000000-0000-4000-8000-000000000001'}]},
+                        'streamSettings':stream}], 'outbounds':[{'protocol':'freedom','tag':'direct'}]}
+                path=self.root/'config.json'
+                path.write_text(json.dumps(config))
+                with self.subTest(network=network,security=security):
+                    result=subprocess.run([XRAY,'run','-test','-config',str(path)],capture_output=True,text=True,timeout=15)
+                    self.assertEqual(result.returncode==0,expected,result.stdout+result.stderr)
