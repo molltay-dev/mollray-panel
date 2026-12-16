@@ -64,7 +64,7 @@ read -rp 'Продолжить установку пакетов и настро
 
 log 'Обновление репозиториев и установка Nginx, Certbot, Python.'
 apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nginx certbot curl ca-certificates python3 openssl iproute2 tar unzip
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nginx certbot curl ca-certificates python3 python3-qrcode openssl iproute2 tar unzip
 command -v python3 >/dev/null || fail 'Python не найден.'
 if ss -ltnH | awk '{print $4}' | grep -Eq ":${PANEL_PORT}$"; then fail 'Порт панели занят.'; fi
 
