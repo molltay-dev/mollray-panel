@@ -46,6 +46,33 @@ class AgentSafetyTests(unittest.TestCase):
         with self.assertRaises(self.agent.ActionError):
             self.agent.update_site('x'*150001)
 
+
+    def test_telemt_update_preserves_unrelated_users(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file=Path(tmp)/'telemt.toml'
+            file.write_text('[server]\nport = 17443\n[server.api]\nenabled = true\n[censorship]\ntls_domain = "old.example"\n[access.users]\nhello = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"\nother = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"\n')
+            with patch.object(self.agent,'TELEMT_CONFIG',file), patch.object(self.agent,'BACKUPS',Path(tmp)/'backups'), patch.object(self.agent,'run',return_value={'ok':True,'message':'active','code':0}):
+                self.agent.telemt_apply({'domain':'new.example','port':18443,'secret':'c'*32})
+                result=self.agent.telemt_read()
+                self.assertEqual(result['domain'],'new.example')
+                self.assertEqual(result['port'],18443)
+                self.assertEqual(result['users']['hello'],'c'*32)
+                self.assertEqual(result['users']['other'],'b'*32)
+                self.assertIn('enabled = true',result['content'])
+    def test_telemt_rejects_bad_secret(self):
+        with self.assertRaises(self.agent.ActionError):
+            self.agent.telemt_apply({'domain':'example.com','port':443,'secret':'invalid'})
+    def test_reality_rejects_invalid_private_key(self):
+        with patch.object(self.agent,'run') as command:
+            with self.assertRaises(self.agent.ActionError):
+                self.agent.reality_keys({'privateKey':'--invalid'})
+            command.assert_not_called()
+    def test_reality_public_key_parser(self):
+        with patch.object(self.agent,'run',return_value={'ok':True,'message':'PrivateKey: '+ 'A'*43+'\nPassword: '+'B'*43+'\nHash32: C','code':0}) as command:
+            result=self.agent.reality_keys({'privateKey':'A'*43})
+            self.assertEqual(result['publicKey'],'B'*43)
+            self.assertEqual(command.call_args.args[-2:],('-i','A'*43))
+
 class WebTests(unittest.TestCase):
     def setUp(self):
         salt=b'0123456789abcdef'
