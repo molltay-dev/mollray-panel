@@ -173,10 +173,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not isinstance(request, dict): raise ValueError('Ожидался JSON-объект.')
         except (ValueError, UnicodeError) as error:
             return self.jsend(400, {'ok': False, 'error': str(error)})
-        paths = {'telemt/apply': 'telemt_apply', 'xray/validate': 'xray_validate', 'xray/apply': 'xray_apply', 'site/save': 'site_write', 'nginx/test': 'nginx_test', 'service': 'service'}
+        paths = {'reality/generate': 'reality_generate', 'reality/public': 'reality_public', 'telemt/apply': 'telemt_apply', 'xray/validate': 'xray_validate', 'xray/apply': 'xray_apply', 'site/save': 'site_write', 'nginx/test': 'nginx_test', 'service': 'service'}
         action = paths.get(suffix[4:])
         if not action: return self.jsend(404, {'ok': False, 'error': 'Операция не найдена.'})
         payload = {'action': action}
+        if action == 'reality_public': payload['privateKey'] = request.get('privateKey')
         if action == 'telemt_apply':
             for key in ('domain', 'port', 'secret'): payload[key] = request.get(key)
         if action in ('xray_validate', 'xray_apply', 'site_write'): payload['content'] = request.get('content')
