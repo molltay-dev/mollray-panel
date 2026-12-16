@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install test dependencies
         run: |
-          python3 -m pip install qrcode==8.2
+          python3 -m pip install qrcode==8.2 cryptography==46.0.3
           npm install --no-save --ignore-scripts jsdom@26.1.0
       - name: Download pinned Xray integration binary
         run: |
