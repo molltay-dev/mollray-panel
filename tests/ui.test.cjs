@@ -17,7 +17,7 @@ async function waitFor(fn){
  for(let i=0;i<100;i++){const value=fn();if(value)return value;await sleep(10)}
  throw Error('UI timeout');
 }
-async function setup(){
+async function setup(input=config){
  const dom=new JSDOM(html,{url:'https://panel.example.com:52791/a/b/',runScripts:'outside-only'});
  const w=dom.window, d=w.document, calls=[];
  w.confirm=()=>true;
@@ -28,7 +28,7 @@ async function setup(){
    let data={ok:true};
    if(url==='api/session')data.csrf='test';
    if(url==='api/status')Object.assign(data,{services:{xray:'active'},site_exists:true,xray_config_exists:true});
-   if(url==='api/xray')data.content=JSON.stringify(config);
+   if(url==='api/xray')data.content=JSON.stringify(input);
    return {ok:true,status:200,json:async()=>data};
  };
  w.eval(source);
@@ -87,5 +87,17 @@ test('connection URI is generated from current inbound including WS host',async(
  assert.equal(url.port,'8443');
  assert.equal(url.searchParams.get('host'),'example.com');
  assert.equal(url.searchParams.get('path'),'/old');
+ }finally{dom.window.close()}
+});
+
+test('empty outbounds receive a visible direct-route draft',async()=>{
+ const {dom,d,button,calls}=await setup({...config,outbounds:[]});
+ try{
+ assert.match(d.querySelector('#view').textContent,/отсутствовал исходящий маршрут/);
+ button('Применить').click();
+ const call=await waitFor(()=>calls.find(c=>c.url==='api/xray/apply'));
+ const saved=JSON.parse(JSON.parse(call.options.body).content);
+ assert.deepEqual(saved.outbounds,[{protocol:'freedom',tag:'direct',settings:{}}]);
+ await waitFor(()=>d.querySelector('#alert').textContent==='Готово');
  }finally{dom.window.close()}
 });
