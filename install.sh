@@ -117,7 +117,9 @@ trap 'rm -f "${XRAY_INSTALLER:-}" "${TELEMT_INSTALLER:-}"' EXIT
 curl -fsSL --retry 3 https://raw.githubusercontent.com/telemt/telemt/main/install.sh -o "$TELEMT_INSTALLER"
 TELEMT_PORT=17443
 if ss -ltnH | awk '{print $4}' | grep -Eq ":${TELEMT_PORT}$"; then fail 'Порт 17443 занят, установка Telemt невозможна.'; fi
-sh "$TELEMT_INSTALLER" --lang ru --domain "$DOMAIN" --port "$TELEMT_PORT"
+if ! sh "$TELEMT_INSTALLER" --lang ru --domain "$DOMAIN" --port "$TELEMT_PORT"; then
+  log 'ВНИМАНИЕ: Telemt не удалось установить. Панель продолжит установку; Telemt можно установить позже.'
+fi
 systemctl disable --now telemt.service 2>/dev/null || true
 log 'Telemt WEB Proxy — режим того же Telemt, отдельный пакет не нужен. Режим не включаем до настройки Nginx и Telemt.'
 
