@@ -10,11 +10,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install test dependencies
+        run: |
+          python3 -m pip install qrcode==8.2
+          npm install --no-save --ignore-scripts jsdom@26.1.0
       - name: Test Python backend
         run: |
           python3 -m compileall -q backend
           python3 -m unittest discover -s tests -v
       - name: Check frontend JavaScript
-        run: node --check frontend/app.js
+        run: |
+          node --check frontend/app.js
+          node --test tests/ui.test.cjs
       - name: Check installer shell syntax
-        run: bash -n install.sh
+        run: |
+          bash -n install.sh
+          bash -n update.sh
