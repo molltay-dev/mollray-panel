@@ -138,12 +138,23 @@ def telemt_apply(request):
         raise ActionError('Некорректный TLS-домен.')
     if type(port) is not int or not 1 <= port <= 65535:
         raise ActionError('Некорректный порт.')
-    if not isinstance(secret, str) or not re.fullmatch(r'[0-9a-fA-F]{32}', secret):
-        raise ActionError('Секрет: 32 шестнадцатеричных символа.')
+    users = request.get('users')
+    if users is None:
+        if not isinstance(secret, str) or not re.fullmatch(r'[0-9a-fA-F]{32}', secret):
+            raise ActionError('Секрет: 32 шестнадцатеричных символа.')
+    elif not isinstance(users, dict) or not 1 <= len(users) <= 200 or any(
+        not isinstance(k, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', k)
+        or not isinstance(v, str) or not re.fullmatch(r'[0-9a-fA-F]{32}', v)
+        for k, v in users.items()
+    ):
+        raise ActionError('Нужно от 1 до 200 пользователей с уникальными именами и 32 hex-символами секрета.')
     with LOCK:
         current = telemt_read()
         raw = current['content']
-        for section, key, value in [('server', 'port', str(port)), ('censorship', 'tls_domain', json.dumps(domain)), ('access.users', 'hello', json.dumps(secret.lower()))]:
+        updates = [('server', 'port', str(port)), ('censorship', 'tls_domain', json.dumps(domain))]
+        if users is None:
+            updates.append(('access.users', 'hello', json.dumps(secret.lower())))
+        for section, key, value in updates:
             pattern = r'(?m)^[ \t]*\[' + re.escape(section) + r'\][ \t]*(?:#.*)?$'
             match = re.search(pattern, raw)
             if not match:
@@ -156,7 +167,18 @@ def telemt_apply(request):
             if not count:
                 body = '\n' + key + ' = ' + value + '\n' + body
             raw = raw[:start] + body + raw[end:]
-        tomllib.loads(raw)
+        if users is not None:
+            match = re.search(r'(?m)^[ \t]*\[access\.users\][ \t]*(?:#.*)?$', raw)
+            if not match:
+                raise ActionError('Не найдена секция access.users')
+            start = match.end()
+            next_section = re.search(r'(?m)^[ \t]*\[', raw[start:])
+            end = start + next_section.start() if next_section else len(raw)
+            body = '\n' + '\n'.join(json.dumps(k) + ' = ' + json.dumps(v.lower()) for k, v in users.items()) + '\n\n'
+            raw = raw[:start] + body + raw[end:]
+        parsed = tomllib.loads(raw)
+        if users is not None and parsed.get('access', {}).get('users') != {k: v.lower() for k, v in users.items()}:
+            raise ActionError('Проверка таблицы пользователей не пройдена.')
         backup = make_backup(TELEMT_CONFIG, 'telemt')
         atomic_write(TELEMT_CONFIG, raw.encode())
         try:
