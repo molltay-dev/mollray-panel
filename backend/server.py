@@ -190,11 +190,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.jsend(503, {'ok': False, 'error': 'Для QR-кодов установите python3-qrcode на VPS.'})
             except qrcode.exceptions.DataOverflowError:
                 return self.jsend(400, {'ok': False, 'error': 'Ссылка слишком длинная для QR.'})
-        paths = {'certificate/prepare': 'certificate_prepare', 'reality/generate': 'reality_generate', 'reality/public': 'reality_public', 'telemt/apply': 'telemt_apply', 'xray/validate': 'xray_validate', 'xray/apply': 'xray_apply', 'site/save': 'site_write', 'nginx/test': 'nginx_test', 'service': 'service'}
+        paths = {'certificate/prepare': 'certificate_prepare', 'reality/generate': 'reality_generate', 'reality/scan': 'reality_scan', 'reality/keypair': 'reality_keypair', 'reality/public': 'reality_public', 'telemt/apply': 'telemt_apply', 'xray/validate': 'xray_validate', 'xray/apply': 'xray_apply', 'site/save': 'site_write', 'nginx/test': 'nginx_test', 'service': 'service'}
         action = paths.get(suffix[4:])
         if not action: return self.jsend(404, {'ok': False, 'error': 'Операция не найдена.'})
         payload = {'action': action}
         if action == 'reality_public': payload['privateKey'] = request.get('privateKey')
+        if action == 'reality_scan':
+            payload['mode'] = request.get('mode', 'auto')
+            payload['host'] = request.get('host')
         if action == 'certificate_prepare': payload['name'] = request.get('name')
         if action == 'telemt_apply':
             for key in ('domain', 'port', 'secret', 'users'): payload[key] = request.get(key)
