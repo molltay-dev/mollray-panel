@@ -38,12 +38,16 @@ async function inbounds(){
  if(!Array.isArray(config.inbounds))throw Error('inbounds должен быть массивом');
  const clone=x=>JSON.parse(JSON.stringify(x));
  let dirty=false,editing=false;
+ const missingOutbound=config.outbounds===undefined||(Array.isArray(config.outbounds)&&!config.outbounds.length);
+ if(missingOutbound){config.outbounds=[{protocol:'freedom',tag:'direct',settings:{}}];dirty=true;}
  leaveGuard=()=>!(dirty||editing)||confirm('Есть несохранённые изменения. Покинуть страницу?');
  const box=create('section',undefined,'box'), list=create('div'), form=create('section',undefined,'box');
  const summary=create('span','','muted');
  const top=create('div',undefined,'toolbar');
  top.append(button('+ Добавить inbound',()=>edit(-1),'primary'),summary);
- box.append(top,list);
+ box.append(top);
+ if(missingOutbound)box.append(create('p','В конфигурации отсутствовал исходящий маршрут. В черновик добавлен direct (freedom). Нажмите «Применить», чтобы сохранить его.','notice'));
+ box.append(list);
  const controls=create('div',undefined,'toolbar');
  let revision=data.revision;
  const payload=()=>({content:JSON.stringify(config,null,2),revision});
