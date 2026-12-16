@@ -92,6 +92,7 @@ async function inbounds(){
  const networks=['tcp','raw','kcp','ws','grpc','httpupgrade','xhttp'];
  if(stream.network&&!networks.includes(stream.network))networks.push(stream.network);
  const net=field(networkBox,'Тип',stream.network||'tcp',networks);
+ for(const option of net.options)if(['kcp','mkcp'].includes(option.value))option.textContent='mKCP (UDP)';
  const networkFields=create('div',undefined,'grid2');networkBox.append(networkFields);
  const tlsBox=create('fieldset');tlsBox.append(create('legend','Безопасность'));form.append(tlsBox);
  const sec=field(tlsBox,'Режим',stream.security||'none',['none','tls','reality']);
@@ -212,6 +213,8 @@ async function inbounds(){
  const target=field(securityFields,'Target',base.target||base.dest||''),sni=field(securityFields,'Server names',(base.serverNames||[]).join(','));
  const privateKey=field(securityFields,'Private key',base.privateKey||''),publicKey=field(securityFields,'Public key',''),short=field(securityFields,'Short IDs',(base.shortIds||[]).join(','));
  publicKey.readOnly=true;publicKey.placeholder='Получить из приватного ключа';
+ let shortExplicit=Array.isArray(base.shortIds)&&base.shortIds.length>0;
+ short.oninput=()=>shortExplicit=true;
  function invalidatePublic(){publicKey.value=''}
  privateKey.oninput=invalidatePublic;
  let checkedTarget='';
@@ -225,7 +228,7 @@ async function inbounds(){
  }
  function setKeys(keys,rotate=false){
  privateKey.value=keys.privateKey;publicKey.value=keys.publicKey;
- if(rotate||!short.value.trim())short.value=keys.shortId;
+ if(rotate||!shortExplicit){short.value=keys.shortId;shortExplicit=true;}
  }
  async function useCandidate(candidate){
  if(!candidate?.ok||!helper.isConnected)return;
@@ -233,7 +236,7 @@ async function inbounds(){
  if(!keys||!helper.isConnected)return;
  target.value=candidate.target;sni.value=candidate.serverName;setKeys(keys);
  checkedTarget=candidate.host;
- scanStatus.textContent='Выбрано: '+candidate.host+' · TLS 1.3 / h2 · '+candidate.latencyMs+' мс. Существующие ключи сохранены, если были заданы.';
+ scanStatus.textContent='Выбрано: '+candidate.host+' · TLS 1.3 / h2 · '+candidate.latencyMs+' мс. Существующие ключи сохранены, если были заданы. При смене SNI заново экспортируйте клиентские ссылки.';
  }
  function drawResults(items){
  resultsBox.replaceChildren();
@@ -254,7 +257,7 @@ async function inbounds(){
  drawResults(result.results);
  scanStatus.textContent=result.message;
  if(result.selected)await useCandidate(result.selected);
- else scanStatus.textContent='Подходящая цель не найдена. Текущие параметры не изменены.';
+ else{scanStatus.textContent='Подходящая цель не найдена. Текущие параметры не изменены.';flash(scanStatus.textContent,true)}
  }
  const controls=create('div',undefined,'toolbar');
  controls.append(button('Автоподбор (15 сайтов)',()=>scan('auto'),'primary'),button('Проверить свой сайт',()=>scan('custom')));
@@ -269,7 +272,7 @@ async function inbounds(){
  const keys=await act(()=>obtainKeys(true),'Новая пара создана');if(keys&&helper.isConnected)setKeys(keys,true);
  }),button('Новый Short ID',()=>{
  if(short.value&&!confirm('Заменить Short ID? Старые ссылки могут перестать работать.'))return;
- short.value=hexSecret().slice(0,16);
+ short.value=hexSecret().slice(0,16);shortExplicit=true;
  }));
  securityFields.append(keyControls);
  readSecurity=()=>{const out={...base,target:target.value.trim(),serverNames:sni.value.split(',').map(x=>x.trim()).filter(Boolean),privateKey:privateKey.value.trim(),shortIds:short.value.split(',').map(x=>x.trim())};delete out.dest;return out};return
