@@ -4,6 +4,8 @@ import json
 import re
 import tomllib
 import secrets
+import socket
+import ssl
 import os
 import pathlib
 import grp
@@ -165,11 +167,49 @@ def telemt_apply(request):
             raise ActionError('Telemt не запустился; конфигурация восстановлена.')
     return {'ok': True, 'message': 'Telemt настроен и перезапущен.', 'backup': backup}
 
+def reality_keys(request):
+    binary = shutil.which('xray') or '/usr/local/bin/xray'
+    private = request.get('privateKey')
+    args = [binary, 'x25519']
+    if private is not None:
+        if not isinstance(private, str) or not re.fullmatch(r'[A-Za-z0-9_-]{43}', private):
+            raise ActionError('Некорректный privateKey.')
+        args += ['-i', private]
+    result = run(*args, check=True)
+    values = {}
+    for line in result['message'].splitlines():
+        if ':' in line:
+            k, v = line.split(':', 1)
+            values[k.lower().replace(' ', '')] = v.strip()
+    public = values.get('publickey') or values.get('password')
+    if not public:
+        raise ActionError('Не удалось прочитать публичный ключ Xray.')
+    if private is not None:
+        return {'ok': True, 'publicKey': public}
+    private = values.get('privatekey')
+    if not private:
+        raise ActionError('Не удалось прочитать приватный ключ Xray.')
+    for host in ('www.microsoft.com', 'www.apple.com', 'www.cloudflare.com'):
+        try:
+            ctx = ssl.create_default_context()
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            ctx.set_alpn_protocols(['h2'])
+            with socket.create_connection((host, 443), timeout=3) as sock:
+                with ctx.wrap_socket(sock, server_hostname=host) as tls:
+                    if tls.selected_alpn_protocol() != 'h2':
+                        continue
+            return {'ok': True, 'privateKey': private, 'publicKey': public, 'shortId': secrets.token_hex(8), 'target': host + ':443', 'serverName': host}
+        except OSError:
+            continue
+    raise ActionError('Не найдена доступная TLS 1.3 / h2 цель.')
+
 def dispatch(request):
     if not isinstance(request, dict):
         raise ActionError('Некорректный запрос.')
     action = request.get('action')
     if action == 'status': return status()
+    if action == 'reality_generate': return reality_keys({})
+    if action == 'reality_public': return reality_keys(request)
     if action == 'telemt_read': return telemt_read()
     if action == 'telemt_apply': return telemt_apply(request)
     if action == 'xray_read':
