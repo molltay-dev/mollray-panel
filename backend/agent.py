@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Privileged local agent. Only allowlisted operations over a group-owned Unix socket."""
 import json
+import hashlib
+import time
 import re
 import tomllib
 import secrets
@@ -9,6 +11,7 @@ import ssl
 import os
 import pathlib
 import grp
+import sys
 import shutil
 import socketserver
 import stat
@@ -87,25 +90,34 @@ def make_backup(path, key):
         old.unlink(missing_ok=True)
     return str(target) if path.exists() else None
 
-def apply_xray(config):
+def apply_xray(config, revision=None):
     tested = validate_xray(config)
     if not tested['ok']:
         raise ActionError('Xray отклонил конфигурацию: ' + tested['message'])
     with LOCK:
         previous = XRAY_CONFIG.read_bytes() if XRAY_CONFIG.exists() else None
+        current_revision = hashlib.sha256(previous or b'').hexdigest()
+        if revision is not None and revision != current_revision:
+            raise ActionError('Конфигурация изменилась на сервере. Обновите страницу перед сохранением.')
+        was_active = run('systemctl', 'is-active', 'xray', timeout=5)['ok']
         backup = make_backup(XRAY_CONFIG, 'xray')
         atomic_write(XRAY_CONFIG, config.encode('utf-8'))
-        result = run('systemctl', 'restart', 'xray', timeout=20)
-        if not result['ok']:
+        try:
+            run('systemctl', 'restart', 'xray', timeout=20, check=True)
+            time.sleep(0.5)
+            run('systemctl', 'is-active', 'xray', timeout=5, check=True)
+        except ActionError as error:
             if previous is None:
                 XRAY_CONFIG.unlink(missing_ok=True)
             else:
                 atomic_write(XRAY_CONFIG, previous)
-            run('systemctl', 'restart', 'xray', timeout=20)
-            raise ActionError('Xray не запустился; конфигурация восстановлена. ' + result['message'])
-    # Applying a valid config also enables Xray after reboot; the initial installer leaves it disabled.
-    run('systemctl', 'enable', 'xray', timeout=10)
-    return {'ok': True, 'message': 'Конфигурация применена, Xray перезапущен.', 'backup': backup}
+            try:
+                run('systemctl', 'restart' if was_active else 'stop', 'xray', timeout=20, check=True)
+            except ActionError as rollback_error:
+                raise ActionError('Конфигурация восстановлена, но восстановить состояние Xray не удалось: ' + str(rollback_error)) from error
+            raise ActionError('Xray не запустился; предыдущая конфигурация восстановлена. ' + str(error))
+        run('systemctl', 'enable', 'xray', timeout=10)
+    return {'ok': True, 'message': 'Конфигурация применена, Xray перезапущен.', 'backup': backup, 'revision': hashlib.sha256(config.encode('utf-8')).hexdigest()}
 
 def update_site(content):
     if not isinstance(content, str) or not content or len(content.encode('utf-8')) > 150_000:
@@ -137,12 +149,23 @@ def telemt_apply(request):
         raise ActionError('Некорректный TLS-домен.')
     if type(port) is not int or not 1 <= port <= 65535:
         raise ActionError('Некорректный порт.')
-    if not isinstance(secret, str) or not re.fullmatch(r'[0-9a-fA-F]{32}', secret):
-        raise ActionError('Секрет: 32 шестнадцатеричных символа.')
+    users = request.get('users')
+    if users is None:
+        if not isinstance(secret, str) or not re.fullmatch(r'[0-9a-fA-F]{32}', secret):
+            raise ActionError('Секрет: 32 шестнадцатеричных символа.')
+    elif not isinstance(users, dict) or not 1 <= len(users) <= 200 or any(
+        not isinstance(k, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', k)
+        or not isinstance(v, str) or not re.fullmatch(r'[0-9a-fA-F]{32}', v)
+        for k, v in users.items()
+    ):
+        raise ActionError('Нужно от 1 до 200 пользователей с уникальными именами и 32 hex-символами секрета.')
     with LOCK:
         current = telemt_read()
         raw = current['content']
-        for section, key, value in [('server', 'port', str(port)), ('censorship', 'tls_domain', json.dumps(domain)), ('access.users', 'hello', json.dumps(secret.lower()))]:
+        updates = [('server', 'port', str(port)), ('censorship', 'tls_domain', json.dumps(domain))]
+        if users is None:
+            updates.append(('access.users', 'hello', json.dumps(secret.lower())))
+        for section, key, value in updates:
             pattern = r'(?m)^[ \t]*\[' + re.escape(section) + r'\][ \t]*(?:#.*)?$'
             match = re.search(pattern, raw)
             if not match:
@@ -155,7 +178,18 @@ def telemt_apply(request):
             if not count:
                 body = '\n' + key + ' = ' + value + '\n' + body
             raw = raw[:start] + body + raw[end:]
-        tomllib.loads(raw)
+        if users is not None:
+            match = re.search(r'(?m)^[ \t]*\[access\.users\][ \t]*(?:#.*)?$', raw)
+            if not match:
+                raise ActionError('Не найдена секция access.users')
+            start = match.end()
+            next_section = re.search(r'(?m)^[ \t]*\[', raw[start:])
+            end = start + next_section.start() if next_section else len(raw)
+            body = '\n' + '\n'.join(json.dumps(k) + ' = ' + json.dumps(v.lower()) for k, v in users.items()) + '\n\n'
+            raw = raw[:start] + body + raw[end:]
+        parsed = tomllib.loads(raw)
+        if users is not None and parsed.get('access', {}).get('users') != {k: v.lower() for k, v in users.items()}:
+            raise ActionError('Проверка таблицы пользователей не пройдена.')
         backup = make_backup(TELEMT_CONFIG, 'telemt')
         atomic_write(TELEMT_CONFIG, raw.encode())
         try:
@@ -166,6 +200,83 @@ def telemt_apply(request):
             run('systemctl', 'restart', 'telemt')
             raise ActionError('Telemt не запустился; конфигурация восстановлена.')
     return {'ok': True, 'message': 'Telemt настроен и перезапущен.', 'backup': backup}
+
+CERT_LIVE = pathlib.Path('/etc/letsencrypt/live')
+XRAY_TLS = pathlib.Path('/etc/mollray-xray-tls')
+CERT_HOOK = pathlib.Path('/etc/letsencrypt/renewal-hooks/deploy/mollray-xray')
+
+def certificate_names():
+    result = []
+    for path in sorted(CERT_LIVE.glob('*')):
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}', path.name):
+            continue
+        if not (path / 'fullchain.pem').is_file() or not (path / 'privkey.pem').is_file():
+            continue
+        info = run('openssl', 'x509', '-in', str(path / 'fullchain.pem'), '-noout', '-enddate', '-ext', 'subjectAltName', timeout=5)
+        if not info['ok']:
+            continue
+        domains = re.findall(r'DNS:([^,\s]+)', info['message'])
+        result.append({'name': path.name, 'domains': domains, 'expires': next((x.partition('=')[2] for x in info['message'].splitlines() if x.startswith('notAfter=')), '')})
+    return {'ok': True, 'certificates': result}
+
+def xray_cert_group():
+    user = run('systemctl', 'show', '-p', 'User', '--value', 'xray.service', check=True)['message'].strip()
+    if user in ('', 'root'):
+        return 0
+    if user != 'xray':
+        raise ActionError('Автоматическое копирование ключа разрешено только для отдельного пользователя xray или root.')
+    group = run('systemctl', 'show', '-p', 'Group', '--value', 'xray.service', check=True)['message'].strip()
+    if group not in ('', 'xray'):
+        raise ActionError('Для автонастройки TLS требуется группа xray.')
+    return grp.getgrnam('xray').gr_gid
+
+def write_protected(path, data, gid, mode):
+    fd, filename = tempfile.mkstemp(prefix='.mollray-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chown(filename, 0, gid)
+        os.chmod(filename, mode)
+        os.replace(filename, path)
+    finally:
+        if os.path.exists(filename):
+            os.unlink(filename)
+
+def prepare_certificate(name, install_hook=True):
+    if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}', name):
+        raise ActionError('Некорректное имя сертификата.')
+    source = CERT_LIVE / name
+    if not (source / 'fullchain.pem').is_file() or not (source / 'privkey.pem').is_file():
+        raise ActionError('Сертификат не найден.')
+    gid = xray_cert_group()
+    destination = XRAY_TLS / name
+    for folder in (XRAY_TLS, destination):
+        if folder.is_symlink():
+            raise ActionError('Недопустимый каталог TLS.')
+        folder.mkdir(exist_ok=True, mode=0o750)
+        os.chown(folder, 0, gid)
+        os.chmod(folder, 0o750)
+    for file in ('fullchain.pem', 'privkey.pem'):
+        write_protected(destination / file, (source / file).read_bytes(), gid, 0o640)
+    if install_hook:
+        CERT_HOOK.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+        write_protected(CERT_HOOK, b'#!/bin/sh\nexec /usr/bin/python3 /opt/mollray/agent.py --renew-certificates\n', 0, 0o755)
+    return {'ok': True, 'certificateFile': str(destination / 'fullchain.pem'), 'keyFile': str(destination / 'privkey.pem'), 'message': 'Сертификат скопирован с закрытыми правами для Xray. Обновление Certbot подключено.'}
+
+def renew_certificates():
+    if not XRAY_TLS.is_dir():
+        return
+    renewed = os.environ.get('RENEWED_LINEAGE')
+    if not renewed:
+        return
+    name = pathlib.Path(renewed).name
+    if not (XRAY_TLS / name).is_dir():
+        return
+    prepare_certificate(name, install_hook=False)
+    if run('systemctl', 'is-active', 'xray.service')['ok']:
+        run('systemctl', 'restart', 'xray.service', timeout=20, check=True)
 
 def reality_keys(request):
     binary = shutil.which('xray') or '/usr/local/bin/xray'
@@ -208,15 +319,19 @@ def dispatch(request):
         raise ActionError('Некорректный запрос.')
     action = request.get('action')
     if action == 'status': return status()
+    if action == 'certificates': return certificate_names()
+    if action == 'certificate_prepare':
+        with LOCK: return prepare_certificate(request.get('name'))
     if action == 'reality_generate': return reality_keys({})
     if action == 'reality_public': return reality_keys(request)
     if action == 'telemt_read': return telemt_read()
     if action == 'telemt_apply': return telemt_apply(request)
     if action == 'xray_read':
         if not XRAY_CONFIG.is_file(): raise ActionError('Конфиг Xray не найден.')
-        return {'ok': True, 'content': XRAY_CONFIG.read_text(encoding='utf-8')}
+        raw = XRAY_CONFIG.read_bytes()
+        return {'ok': True, 'content': raw.decode('utf-8'), 'revision': hashlib.sha256(raw).hexdigest()}
     if action == 'xray_validate': return validate_xray(request.get('content'))
-    if action == 'xray_apply': return apply_xray(request.get('content'))
+    if action == 'xray_apply': return apply_xray(request.get('content'), request.get('revision'))
     if action == 'site_read':
         if not SITE_HTML.is_file(): raise ActionError('HTML сайта не найден.')
         return {'ok': True, 'content': SITE_HTML.read_text(encoding='utf-8')}
@@ -277,4 +392,7 @@ def main():
         SOCKET.unlink(missing_ok=True)
 
 if __name__ == '__main__':
-    main()
+    if sys.argv[1:] == ['--renew-certificates']:
+        renew_certificates()
+    else:
+        main()
