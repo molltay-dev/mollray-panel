@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit, parse_qs
 
-from test_mvp import load, WebTests
+import test_mvp as mvp
+from test_mvp import load
 import subscriptions as subs
 import updater
 import metrics
@@ -129,9 +130,12 @@ class SubscriptionTests(unittest.TestCase):
                     agent.apply_xray(json.dumps(cfg),subscription_records=records)
                 self.assertEqual(file.read_text(),raw)
 
-class PublicWebTests(WebTests):
+class PublicWebTests(unittest.TestCase):
+    call=mvp.WebTests.call
+    login=mvp.WebTests.login
+    tearDown=mvp.WebTests.tearDown
     def setUp(self):
-        super().setUp()
+        mvp.WebTests.setUp(self)
         self.module.SITE_DOMAIN=DOMAIN
         cfg=config()
         self.record=subs.project(cfg,create_record(cfg,['raw']),DOMAIN,lambda private:PUB)[0]
