@@ -41,7 +41,7 @@ async function setup(){
  return {dom,w,d,calls,button,field,change};
 }
 test('inbound forms render only relevant options and retain untouched fields',async()=>{
- const {dom,button,field,change,calls}=await setup();
+ const {dom,d,button,field,change,calls}=await setup();
  try{
  button('Правка').click();
  assert.equal(field('Path').value,'/old');
@@ -73,6 +73,7 @@ test('inbound forms render only relevant options and retain untouched fields',as
  assert.equal(saved.inbounds[0].settings.clients[0].level,5);
  assert.equal(saved.inbounds[0].streamSettings.wsSettings.path,'/old');
  assert.equal(saved.inbounds[0].streamSettings.kcpSettings,undefined);
+ await waitFor(()=>d.querySelector('#alert').textContent==='Готово');
  }finally{dom.window.close()}
 });
 test('connection URI is generated from current inbound including WS host',async()=>{
