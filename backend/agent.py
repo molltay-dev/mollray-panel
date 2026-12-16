@@ -98,6 +98,8 @@ def apply_xray(config):
                 atomic_write(XRAY_CONFIG, previous)
             run('systemctl', 'restart', 'xray', timeout=20)
             raise ActionError('Xray не запустился; конфигурация восстановлена. ' + result['message'])
+    # Applying a valid config also enables Xray after reboot; the initial installer leaves it disabled.
+    run('systemctl', 'enable', 'xray', timeout=10)
     return {'ok': True, 'message': 'Конфигурация применена, Xray перезапущен.', 'backup': backup}
 
 def update_site(content):
