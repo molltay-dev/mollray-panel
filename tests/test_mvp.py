@@ -4,6 +4,7 @@ import http.client
 import importlib.util
 import json
 import os
+import sys
 from pathlib import Path
 import tempfile
 import threading
@@ -12,6 +13,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/'backend'))
 
 def load(path,name):
     spec=importlib.util.spec_from_file_location(name,ROOT/path)
@@ -22,6 +24,11 @@ def load(path,name):
 class AgentSafetyTests(unittest.TestCase):
     def setUp(self):
         self.agent=load('backend/agent.py','mollray_agent')
+        temp=tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        state=patch.object(self.agent.subscriptions,'STATE',Path(temp.name)/'feeds.json')
+        state.start()
+        self.addCleanup(state.stop)
     def test_deny_unknown_command(self):
         with self.assertRaises(self.agent.ActionError):
             self.agent.dispatch({'action':'exec','command':'id'})
@@ -190,6 +197,9 @@ class WebTests(unittest.TestCase):
         self.module=load('backend/server.py','mollray_server')
         self.temp=tempfile.TemporaryDirectory()
         self.module.ROOT=Path(self.temp.name)
+        state=patch.object(self.module.subscriptions,'STATE',Path(self.temp.name)/'feeds.json')
+        state.start()
+        self.addCleanup(state.stop)
         (Path(self.temp.name)/'index.html').write_text('MOLLRAY_FRONTEND')
         self.httpd=self.module.Threaded(('127.0.0.1',0),self.module.Handler)
         self.port=self.httpd.server_address[1]
