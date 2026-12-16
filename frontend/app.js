@@ -202,19 +202,19 @@ async function showLinks(v){
  try{
  const st=v.streamSettings||{}, proto=v.protocol, host=location.hostname, net=st.network||'tcp', sec=st.security||'none';
  const q=new URLSearchParams({type:net,security:sec});
- if(net==='ws')q.set('path',st.wsSettings?.path||'/');
- if(net==='grpc')q.set('serviceName',st.grpcSettings?.serviceName||'');
- if(net==='xhttp')q.set('path',st.xhttpSettings?.path||'/');
- if(net==='httpupgrade')q.set('path',st.httpupgradeSettings?.path||'/');
+ if(net==='ws'){q.set('path',st.wsSettings?.path||'/');if(st.wsSettings?.headers?.Host)q.set('host',st.wsSettings.headers.Host)}
+ if(net==='grpc'){q.set('serviceName',st.grpcSettings?.serviceName||'');q.set('mode',st.grpcSettings?.multiMode?'multi':'gun')}
+ if(net==='xhttp'){q.set('path',st.xhttpSettings?.path||'/');if(st.xhttpSettings?.host)q.set('host',st.xhttpSettings.host);q.set('mode',st.xhttpSettings?.mode||'auto')}
+ if(net==='httpupgrade'){q.set('path',st.httpupgradeSettings?.path||'/');if(st.httpupgradeSettings?.host)q.set('host',st.httpupgradeSettings.host)}
  if(net==='kcp'){q.set('headerType',st.kcpSettings?.header?.type||'none');if(st.kcpSettings?.seed)q.set('seed',st.kcpSettings.seed)}
- if(sec==='tls')q.set('sni',st.tlsSettings?.serverName||host);
+ if(sec==='tls'){q.set('sni',st.tlsSettings?.serverName||host);if(st.tlsSettings?.alpn?.length)q.set('alpn',st.tlsSettings.alpn.join(','));q.set('fp','chrome')}
  if(sec==='reality'){const r=st.realitySettings||{};const keys=await request('reality/public','POST',{privateKey:r.privateKey});q.set('pbk',keys.publicKey);q.set('sni',r.serverNames?.[0]||'');q.set('sid',r.shortIds?.[0]||'');q.set('fp','chrome')}
  const b64=x=>btoa(String.fromCharCode(...new TextEncoder().encode(x)));
  const links=[];
  for(const c of v.settings?.clients||[]){
  const name=encodeURIComponent(c.email||v.tag||proto);
  if(proto==='vless'||proto==='trojan'){const p=new URLSearchParams(q);if(proto==='vless'){p.set('encryption','none');if(c.flow)p.set('flow',c.flow)}links.push(proto+'://'+encodeURIComponent(proto==='vless'?c.id:c.password)+'@'+host+':'+v.port+'?'+p+'#'+name)}
- if(proto==='vmess'&&sec!=='reality')links.push('vmess://'+b64(JSON.stringify({v:'2',ps:c.email||v.tag,add:host,port:String(v.port),id:c.id,aid:'0',scy:'auto',net,type:st.kcpSettings?.header?.type||'none',path:q.get('path')||q.get('serviceName')||q.get('seed')||'',tls:sec==='tls'?'tls':'',sni:q.get('sni')||''})));
+ if(proto==='vmess'&&sec!=='reality')links.push('vmess://'+b64(JSON.stringify({v:'2',ps:c.email||v.tag,add:host,port:String(v.port),id:c.id,aid:'0',scy:'auto',net,type:st.kcpSettings?.header?.type||'none',host:q.get('host')||'',path:q.get('path')||q.get('serviceName')||q.get('seed')||'',tls:sec==='tls'?'tls':'',sni:q.get('sni')||''})));
  }
  if(proto==='shadowsocks')links.push('ss://'+b64(v.settings.method+':'+v.settings.password).replace(/=+$/,'').replace(/\+/g,'-').replace(/\//g,'_')+'@'+host+':'+v.port+'#'+encodeURIComponent(v.tag||proto));
  if(!links.length)throw Error('Для этого подключения нет поддерживаемых ссылок.');
