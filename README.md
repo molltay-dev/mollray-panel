@@ -10,7 +10,7 @@ MollRay — панель управления сетевой инфрастру�
 apt-get update && apt-get install -y git
 git clone https://github.com/molltay-dev/mollray-panel.git
 cd mollray-panel
-sudo bash install.sh
+bash install.sh
 ~~~
 
 Скрипт спросит домен, прямую A/AAAA-запись или балансировщик/CDN, подтверждение маршрута ACME HTTP-01, email для Let's Encrypt, внешний HTTPS-порт панели (20000–60000 или случайный) и подтверждение установки. После установки он выведет **адрес, логин и пароль**. Случайные логин/пароль имеют ровно **20 букв и цифр**, а путь — два случайных сегмента.
