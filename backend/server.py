@@ -1,65 +1,195 @@
 #!/usr/bin/env python3
-"""Minimal MollRay login + static frontend server, loopback only."""
-import hashlib, hmac, http.cookies, http.server, os, pathlib, secrets, socketserver, time, urllib.parse
-LOGIN=os.environ['MOLLRAY_PANEL_LOGIN']
-SALT_HEX, KEY_HEX=os.environ['MOLLRAY_PANEL_HASH'].split(':')
-SALT=bytes.fromhex(SALT_HEX); KEY=bytes.fromhex(KEY_HEX)
-BASE=os.environ['MOLLRAY_PANEL_PATH']
-PORT=int(os.environ['MOLLRAY_PANEL_PORT'])
-ROOT=pathlib.Path('/opt/mollray/frontend').resolve()
-SESSIONS={}
-HTML_LOGIN='''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MollRay — вход</title><style>body{font:16px system-ui;background:#0c1323;color:#f5f8ff;display:grid;place-items:center;min-height:100vh;margin:0}form{background:#152139;padding:32px;border-radius:20px;min-width:min(320px,80vw);display:grid;gap:14px}input,button{padding:14px;border:0;border-radius:8px}button{background:#24d0bc;font-weight:700;cursor:pointer}p{color:#ffb5b5}</style><form method="post"><h1>MollRay</h1><input name="login" placeholder="Логин" autocomplete="username" required><input name="password" placeholder="Пароль" type="password" autocomplete="current-password" required><button>Войти</button>{error}</form></html>'''
-class Threaded(socketserver.ThreadingMixIn, http.server.HTTPServer): daemon_threads=True
+"""Authenticated developer-only interface for MollRay; listener is loopback-only."""
+import hashlib
+import hmac
+import http.cookies
+import http.server
+import json
+import os
+import pathlib
+import secrets
+import socket
+import socketserver
+import threading
+import time
+import urllib.parse
+
+LOGIN = os.environ['MOLLRAY_PANEL_LOGIN']
+SALT_HEX, KEY_HEX = os.environ['MOLLRAY_PANEL_HASH'].split(':', 1)
+SALT = bytes.fromhex(SALT_HEX)
+PASSWORD_KEY = bytes.fromhex(KEY_HEX)
+BASE = os.environ['MOLLRAY_PANEL_PATH']
+PORT = int(os.environ['MOLLRAY_PANEL_PORT'])
+ROOT = pathlib.Path('/opt/mollray/frontend')
+AGENT_SOCKET = '/run/mollray/agent.sock'
+SESSIONS = {}
+ATTEMPTS = {}
+ACCESS_LOCK = threading.Lock()
+LOGIN_HTML = '''<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MollRay — вход</title><style>body{font:16px system-ui;background:#0b1019;color:#e8eef8;display:grid;place-items:center;min-height:100vh;margin:0}form{background:#131c2a;padding:36px;border:1px solid #253247;border-radius:16px;width:min(420px,90vw);display:grid;gap:14px}h1{color:#70e1c0}input,button{padding:13px;border-radius:8px;font:inherit}input{background:#0b1019;color:#e8eef8;border:1px solid #253247}button{background:#70e1c0;color:#09241e;border:0;font-weight:700;cursor:pointer}.error{color:#ff9d9d}</style></head><body><form method="post"><h1>◈ MollRay</h1><p>Панель разработчика</p><input name="login" placeholder="Логин" autocomplete="username" required><input name="password" placeholder="Пароль" type="password" autocomplete="current-password" required><button type="submit">Войти</button><p class="error">{error}</p></form></body></html>'''
+
+class AgentError(Exception):
+    pass
+
+def ask_agent(payload):
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(35)
+            sock.connect(AGENT_SOCKET)
+            sock.sendall(json.dumps(payload, ensure_ascii=False).encode('utf-8') + b'\n')
+            result = bytearray()
+            while b'\n' not in result:
+                chunk = sock.recv(65536)
+                if not chunk: break
+                result.extend(chunk)
+                if len(result) > 400_000: raise AgentError('Слишком длинный ответ агента.')
+        if not result: raise AgentError('Агент недоступен.')
+        return json.loads(result.split(b'\n', 1)[0])
+    except (OSError, ValueError) as error:
+        raise AgentError(f'Агент не отвечает: {type(error).__name__}') from error
+
+def get_session(cookie_header):
+    cookie = http.cookies.SimpleCookie()
+    try: cookie.load(cookie_header or '')
+    except Exception: return None
+    token = cookie.get('mollray_session')
+    if not token: return None
+    with ACCESS_LOCK:
+        record = SESSIONS.get(token.value)
+        if not record: return None
+        if record['expires'] < time.time():
+            SESSIONS.pop(token.value, None)
+            return None
+        return record
+
+class Threaded(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
 class Handler(http.server.BaseHTTPRequestHandler):
-    def respond(self, code, payload=b'', kind='text/html; charset=utf-8', headers=None):
+    protocol_version = 'HTTP/1.0'
+    def respond(self, code, body=b'', kind='text/html; charset=utf-8', extra=None):
         self.send_response(code)
-        self.send_header('Content-Type', kind)
-        self.send_header('Cache-Control', 'no-store')
-        self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('X-Frame-Options', 'DENY')
-        self.send_header('Referrer-Policy', 'no-referrer')
-        self.send_header('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'")
-        if headers:
-            for k,v in headers.items(): self.send_header(k,v)
-        self.end_headers(); self.wfile.write(payload)
-    def authed(self):
-        cookie=http.cookies.SimpleCookie()
-        try: cookie.load(self.headers.get('Cookie',''))
-        except Exception: return False
-        val=cookie.get('mollray_session')
-        if not val: return False
-        expiry=SESSIONS.get(val.value,0)
-        if expiry < time.time(): SESSIONS.pop(val.value,None); return False
-        return True
+        for k, v in {'Content-Type': kind, 'Content-Length': str(len(body)), 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'"}.items():
+            self.send_header(k, v)
+        for k, v in (extra or {}).items(): self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+    def jsend(self, code, data):
+        self.respond(code, json.dumps(data, ensure_ascii=False).encode('utf-8'), 'application/json; charset=utf-8')
+    def session(self):
+        return get_session(self.headers.get('Cookie'))
+    def route(self):
+        pathname = urllib.parse.urlsplit(self.path).path
+        if not pathname.startswith(BASE): return None
+        return pathname[len(BASE):]
     def do_GET(self):
-        target=urllib.parse.urlsplit(self.path).path
-        if not target.startswith(BASE): return self.respond(404,b'Not found','text/plain; charset=utf-8')
-        if not self.authed(): return self.respond(200,HTML_LOGIN.replace('{error}', '').encode())
-        suffix=target[len(BASE):]
-        if suffix=='logout':
-            c=http.cookies.SimpleCookie(); c['mollray_session']=''; c['mollray_session']['path']=BASE; c['mollray_session']['max-age']=0; c['mollray_session']['httponly']=True; c['mollray_session']['secure']=True; c['mollray_session']['samesite']='Strict'
-            return self.respond(302,b'',headers={'Location':BASE,'Set-Cookie':c.output(header='').strip()})
-        files={'':'index.html','index.html':'index.html','style.css':'style.css','app.js':'app.js'}
-        if suffix not in files: return self.respond(404,b'Not found','text/plain; charset=utf-8')
-        file=ROOT/files[suffix]
-        try: content=file.read_bytes()
-        except OSError: return self.respond(503,b'Frontend is not deployed','text/plain; charset=utf-8')
-        typ='text/html; charset=utf-8' if suffix in ('','index.html') else ('text/css; charset=utf-8' if suffix=='style.css' else 'application/javascript; charset=utf-8')
-        return self.respond(200,content,typ)
+        suffix = self.route()
+        if suffix is None: return self.respond(404, b'Not found', 'text/plain; charset=utf-8')
+        session = self.session()
+        if suffix.startswith('api/'):
+            if not session: return self.jsend(401, {'ok': False, 'error': 'Нужна авторизация.'})
+            route = suffix[4:]
+            if route == 'session': return self.jsend(200, {'ok': True, 'csrf': session['csrf']})
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            params = {'status': {'action': 'status'}, 'xray': {'action': 'xray_read'}, 'site': {'action': 'site_read'}, 'logs': {'action': 'logs', 'name': query.get('service', ['xray'])[0]}}
+            if route not in params: return self.jsend(404, {'ok': False, 'error': 'Адрес не найден.'})
+            try: result = ask_agent(params[route])
+            except AgentError as error: return self.jsend(503, {'ok': False, 'error': str(error)})
+            return self.jsend(200 if result.get('ok') else 400, result)
+        if not session:
+            return self.respond(200, LOGIN_HTML.replace('{error}', '').encode('utf-8'))
+        if suffix == 'logout':
+            raw_cookie = http.cookies.SimpleCookie()
+            try: raw_cookie.load(self.headers.get('Cookie', ''))
+            except Exception: pass
+            with ACCESS_LOCK:
+                token = raw_cookie.get('mollray_session')
+                if token: SESSIONS.pop(token.value, None)
+            cookie = self.make_cookie('', maxage=0)
+            return self.respond(303, b'', extra={'Location': BASE, 'Set-Cookie': cookie})
+        files = {'': ('index.html', 'text/html; charset=utf-8'), 'index.html': ('index.html', 'text/html; charset=utf-8'), 'style.css': ('style.css', 'text/css; charset=utf-8'), 'app.js': ('app.js', 'application/javascript; charset=utf-8')}
+        if suffix not in files: return self.respond(404, b'Not found', 'text/plain; charset=utf-8')
+        name, kind = files[suffix]
+        try: data = (ROOT / name).read_bytes()
+        except OSError: return self.respond(503, b'Frontend not found', 'text/plain; charset=utf-8')
+        return self.respond(200, data, kind)
+    def make_cookie(self, value, maxage=None):
+        cookie = http.cookies.SimpleCookie()
+        cookie['mollray_session'] = value
+        cookie['mollray_session']['path'] = BASE
+        cookie['mollray_session']['httponly'] = True
+        cookie['mollray_session']['secure'] = True
+        cookie['mollray_session']['samesite'] = 'Strict'
+        if maxage is not None: cookie['mollray_session']['max-age'] = maxage
+        return cookie.output(header='').strip()
+    def read_body(self):
+        try: length = int(self.headers.get('Content-Length', '0'))
+        except ValueError: raise ValueError('Content-Length неверный.')
+        if length < 1 or length > 250_000: raise ValueError('Неверный размер запроса.')
+        return self.rfile.read(length)
+    def same_origin(self):
+        origin = self.headers.get('Origin')
+        if not origin: return True
+        host = self.headers.get('Host', '')
+        return origin == 'https://' + host
     def do_POST(self):
-        if urllib.parse.urlsplit(self.path).path != BASE: return self.respond(404,b'Not found','text/plain; charset=utf-8')
-        n=int(self.headers.get('Content-Length','0'))
-        if n>4096 or n<=0: return self.respond(400,b'Bad request','text/plain; charset=utf-8')
-        obj=urllib.parse.parse_qs(self.rfile.read(n).decode('utf-8','replace'))
-        login=obj.get('login',[''])[0]; pw=obj.get('password',[''])[0]
-        key=hashlib.pbkdf2_hmac('sha256',pw.encode(),SALT,600_000)
-        if not (hmac.compare_digest(login,LOGIN) and hmac.compare_digest(key,KEY)):
-            time.sleep(1)
-            return self.respond(401,HTML_LOGIN.replace('{error}', '<p>Неверные данные</p>').encode())
-        token=secrets.token_urlsafe(32); SESSIONS[token]=time.time()+12*3600
-        c=http.cookies.SimpleCookie(); c['mollray_session']=token; c['mollray_session']['path']=BASE; c['mollray_session']['httponly']=True; c['mollray_session']['secure']=True; c['mollray_session']['samesite']='Strict'
-        self.respond(303,b'',headers={'Location':BASE,'Set-Cookie':c.output(header='').strip()})
-    def log_message(self, fmt,*args): pass
-if __name__=='__main__':
-    ROOT.mkdir(exist_ok=True,parents=True)
-    with Threaded(('127.0.0.1',PORT),Handler) as server: server.serve_forever()
+        suffix = self.route()
+        if suffix is None: return self.respond(404, b'Not found', 'text/plain; charset=utf-8')
+        if not self.same_origin(): return self.jsend(403, {'ok': False, 'error': 'Проверка Origin не пройдена.'})
+        if suffix == '':
+            with ACCESS_LOCK:
+                now = time.time()
+                key = self.headers.get('X-Real-IP', self.client_address[0])[:100]
+                stamps = [t for t in ATTEMPTS.get(key, []) if t > now - 600]
+                if len(stamps) >= 8:
+                    ATTEMPTS[key] = stamps
+                    return self.respond(429, LOGIN_HTML.replace('{error}', 'Слишком много попыток. Повторите позже.').encode('utf-8'))
+                stamps.append(now)
+                ATTEMPTS[key] = stamps
+            try:
+                raw = self.read_body()
+                if self.headers.get('Content-Type', '').split(';')[0].strip() != 'application/x-www-form-urlencoded': raise ValueError('Неверный тип данных.')
+                fields = urllib.parse.parse_qs(raw.decode('utf-8', 'replace'))
+                user = fields.get('login', [''])[0]
+                password = fields.get('password', [''])[0]
+            except ValueError:
+                return self.respond(400, LOGIN_HTML.replace('{error}', 'Некорректный запрос.').encode('utf-8'))
+            computed = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), SALT, 600_000)
+            if not (hmac.compare_digest(user, LOGIN) and hmac.compare_digest(computed, PASSWORD_KEY)):
+                return self.respond(401, LOGIN_HTML.replace('{error}', 'Неверные данные.').encode('utf-8'))
+            token = secrets.token_urlsafe(32)
+            with ACCESS_LOCK:
+                SESSIONS[token] = {'expires': time.time() + 8 * 3600, 'csrf': secrets.token_urlsafe(32)}
+                ATTEMPTS.pop(key, None)
+            return self.respond(303, b'', extra={'Location': BASE, 'Set-Cookie': self.make_cookie(token)})
+        if not suffix.startswith('api/'): return self.jsend(404, {'ok': False, 'error': 'Адрес не найден.'})
+        session = self.session()
+        if not session: return self.jsend(401, {'ok': False, 'error': 'Нужна авторизация.'})
+        if not hmac.compare_digest(self.headers.get('X-MollRay-CSRF', ''), session['csrf']):
+            return self.jsend(403, {'ok': False, 'error': 'CSRF token неверный.'})
+        if self.headers.get('Content-Type', '').split(';')[0].strip() != 'application/json':
+            return self.jsend(415, {'ok': False, 'error': 'Нужен JSON.'})
+        try:
+            request = json.loads(self.read_body())
+            if not isinstance(request, dict): raise ValueError('Ожидался JSON-объект.')
+        except (ValueError, UnicodeError) as error:
+            return self.jsend(400, {'ok': False, 'error': str(error)})
+        paths = {'xray/validate': 'xray_validate', 'xray/apply': 'xray_apply', 'site/save': 'site_write', 'nginx/test': 'nginx_test', 'service': 'service'}
+        action = paths.get(suffix[4:])
+        if not action: return self.jsend(404, {'ok': False, 'error': 'Операция не найдена.'})
+        payload = {'action': action}
+        if action in ('xray_validate', 'xray_apply', 'site_write'): payload['content'] = request.get('content')
+        if action == 'service':
+            payload['name'] = request.get('name')
+            payload['operation'] = request.get('operation')
+        try: result = ask_agent(payload)
+        except AgentError as error: return self.jsend(503, {'ok': False, 'error': str(error)})
+        return self.jsend(200 if result.get('ok') else 400, result)
+    def log_message(self, *args):
+        pass
+
+if __name__ == '__main__':
+    if not BASE.startswith('/') or not BASE.endswith('/') or BASE.count('/') < 3:
+        raise SystemExit('MOLLRAY_PANEL_PATH неверный.')
+    with Threaded(('127.0.0.1', PORT), Handler) as httpd:
+        print('MollRay UI listening on 127.0.0.1:' + str(PORT), flush=True)
+        httpd.serve_forever()
