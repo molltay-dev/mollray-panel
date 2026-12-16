@@ -74,6 +74,7 @@ install -d -m 0755 "$APP_DIR"
 cat > "$WEB_DIR/index.html" <<'HTML'
 <!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Welcome</title><style>body{font-family:system-ui;max-width:680px;margin:12vh auto;padding:24px;color:#243041}h1{font-size:2rem}</style></head><body><h1>Сайт работает</h1><p>Это стартовая страница Nginx. Управление сайтом появится в панели MollRay.</p></body></html>
 HTML
+chmod 0644 "$WEB_DIR/index.html"
 cat > "$NGINX_SITE" <<NGINX
 server {
     listen 80;
@@ -153,6 +154,7 @@ fi
 install -d -m 0755 "$APP_DIR/frontend"
 for f in index.html style.css app.js; do
   curl -fsSL --retry 3 "https://raw.githubusercontent.com/molltay-dev/mollray-panel/main/frontend/$f" -o "$APP_DIR/frontend/$f"
+  chmod 0644 "$APP_DIR/frontend/$f"
 done
 cat > "$SERVICE_FILE" <<SERVICE
 [Unit]
