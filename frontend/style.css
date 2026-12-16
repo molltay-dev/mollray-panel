@@ -7,3 +7,5 @@
 .hero{margin-top:0;margin-bottom:20px}
 .hero p{max-width:740px;line-height:1.6}
 @media(max-width:700px){.mode-picker{max-width:390px}.brand{margin-bottom:3px}}
+
+.feature-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin-top:18px}.feature-grid .card{min-height:145px}.feature-grid h3{margin:0 0 10px;font-size:16px}.feature-grid p{line-height:1.55}.feature-grid small{margin-top:16px}
