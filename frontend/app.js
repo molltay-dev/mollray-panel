@@ -1,5 +1,5 @@
 'use strict';
-const routes={overview:'Обзор',xray:'Xray JSON',services:'Службы',website:'Сайт Nginx',logs:'Журналы',about:'О проекте'};
+const routes={overview:'Обзор',inbounds:'Подключения',telemt:'Telegram Proxy',xray:'Xray JSON',services:'Службы',website:'Сайт Nginx',logs:'Журналы',about:'О проекте'};
 const names={nginx:'Nginx',xray:'Xray Core',telemt:'Telemt'};
 const $=id=>document.getElementById(id);
 const create=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n};
@@ -19,5 +19,72 @@ async function services(){const view=root();try{const data=await request('status
 async function website(){const view=root();try{const data=await request('site');const box=create('section',undefined,'box');box.append(create('div','Nginx / статический сайт','tag'),create('h2','Редактор index.html'),create('p','Редактируется только /var/www/mollray/index.html. Системная конфигурация Nginx из браузера пока недоступна.','muted'));const editor=create('textarea',undefined,'editor');editor.value=data.content;editor.spellcheck=false;const controls=create('div',undefined,'toolbar');controls.append(button('Проверить Nginx',()=>act(()=>request('nginx/test','POST',{}))),button('Сохранить HTML',async()=>{if(!confirm('Перезаписать HTML сайта на VPS?'))return;await act(()=>request('site/save','POST',{content:editor.value}))},'primary'));box.append(editor,controls);view.replaceChildren(box)}catch(error){view.replaceChildren(create('div',error.message,'notice'))}}
 async function logs(){const view=root();const box=create('section',undefined,'box');const controls=create('div',undefined,'toolbar');const select=create('select');for(const s of ['nginx','xray','telemt','mollray-panel','mollray-agent']){const opt=create('option',s);opt.value=s;select.append(opt)}const output=create('pre','', 'log');const refresh=async()=>{output.textContent='Получение журнала…';try{const result=await request('logs?service='+encodeURIComponent(select.value));output.textContent=result.content||'Журнал пуст.'}catch(error){output.textContent=error.message}};controls.append(select,button('↻ Обновить журнал',refresh));select.onchange=refresh;box.append(create('h2','Журналы сервисов'),create('p','Последние 75 строк. Секреты могут встречаться в журналах сторонних сервисов — не публикуйте их.','muted'),controls,output);view.replaceChildren(box);await refresh()}
 function about(){const view=$('view');const box=create('section',undefined,'box');box.append(create('h2','Developer MVP'),create('p','Этот выпуск обеспечивает реальные статусы, управление разрешёнными службами, редактирование Xray JSON и HTML сайта, диагностику Nginx и просмотр журналов.','muted'),create('p','Пока не реализованы: автоматическая генерация VLESS/REALITY, WireGuard/AmneziaWG, DNS, маршрутизация, подписки, мультихопы и multi-VPS. Все будущие функции появятся поэтапно.','muted'),create('p','Безопасность: веб-процесс работает без root, операции выполняет ограниченный агент через локальный Unix-сокет. Панель доступна только после входа.','muted'));view.replaceChildren(box)}
-async function render(){navigation();$('title').textContent=routes[page];const current=page;switch(current){case 'overview':return overview();case 'xray':return xray();case 'services':return services();case 'website':return website();case 'logs':return logs();default:return about()}}
+async function render(){navigation();$('title').textContent=routes[page];const current=page;switch(current){case 'overview':return overview();case 'inbounds':return inbounds();case 'telemt':return telemt();case 'xray':return xray();case 'services':return services();case 'website':return website();case 'logs':return logs();default:return about()}}
 $('refresh').onclick=()=>render();(async()=>{try{const res=await request('session');csrf=res.csrf;await render()}catch(error){flash(error.message,true)}})();
+
+function field(parent,label,value='',options=null,type='text'){
+ const wrap=create('label',undefined,'field');wrap.append(create('span',label));
+ const input=create(options?'select':'input');if(options){for(const v of options){const o=create('option',v);o.value=v;input.append(o)}}else input.type=type;
+ input.value=value;wrap.append(input);parent.append(wrap);return input;
+}
+function hexSecret(){return Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('')}
+async function inbounds(){
+ const view=root();
+ try{
+ const data=await request('xray'), config=JSON.parse(data.content);
+ if(!Array.isArray(config.inbounds))config.inbounds=[];
+ const box=create('section',undefined,'box'), list=create('div'), form=create('div',undefined,'box');
+ box.append(create('h2','Входящие подключения'),button('+ Добавить',()=>edit(-1),'primary'),list);
+ const save=async()=>{if(!confirm('Сохранить конфигурацию и перезапустить Xray?'))return;await act(()=>request('xray/apply','POST',{content:JSON.stringify(config,null,2)}))};
+ function draw(){list.replaceChildren();config.inbounds.forEach((v,i)=>{
+ const row=create('div',undefined,'row');row.append(create('strong',v.tag||'Inbound '+(i+1)),create('span',v.protocol+' / '+v.port+' / '+(v.streamSettings?.network||'tcp')),button('Изменить',()=>edit(i)),button('Удалить',()=>{if(confirm('Удалить подключение из черновика?')){config.inbounds.splice(i,1);form.hidden=true;draw()}},'danger'));list.append(row)});if(!config.inbounds.length)list.append(create('p','Нет подключений.','muted'))}
+ function edit(i){
+ form.hidden=false;form.replaceChildren(create('h2',i<0?'Новое подключение':'Изменение подключения'));
+ const old=config.inbounds[i]||{}, stream=old.streamSettings||{}, settings=old.settings||{};
+ const grid=create('div',undefined,'grid2');form.append(grid);
+ const tag=field(grid,'Название',old.tag||'inbound-'+(config.inbounds.length+1));
+ const protocol=field(grid,'Протокол',old.protocol||'vless',['vless','vmess','trojan','shadowsocks','socks','http',...(!['vless','vmess','trojan','shadowsocks','socks','http',undefined].includes(old.protocol)?[old.protocol]:[])]);
+ const port=field(grid,'Порт',old.port||8443,null,'number'), listen=field(grid,'Listen',old.listen||'0.0.0.0');
+ const network=field(grid,'Транспорт',stream.network||'tcp',['tcp','raw','ws','grpc','httpupgrade','xhttp',...(!['tcp','raw','ws','grpc','httpupgrade','xhttp',undefined].includes(stream.network)?[stream.network]:[])]);
+ const security=field(grid,'Безопасность',stream.security||'none',['none','tls','reality']);
+ const path=field(grid,'Путь / gRPC serviceName',stream.wsSettings?.path||stream.grpcSettings?.serviceName||stream.httpupgradeSettings?.path||stream.xhttpSettings?.path||'/');
+ const domain=field(grid,'TLS SNI / домен',stream.tlsSettings?.serverName||'');
+ const cert=field(grid,'TLS: файл сертификата',stream.tlsSettings?.certificates?.[0]?.certificateFile||'');
+ const key=field(grid,'TLS: файл ключа',stream.tlsSettings?.certificates?.[0]?.keyFile||'');
+ const dest=field(grid,'REALITY: target',stream.realitySettings?.target||stream.realitySettings?.dest||'');
+ const sni=field(grid,'REALITY: serverNames через запятую',(stream.realitySettings?.serverNames||[]).join(','));
+ const privateKey=field(grid,'REALITY: privateKey',stream.realitySettings?.privateKey||'');
+ const short=field(grid,'REALITY: shortIds через запятую',(stream.realitySettings?.shortIds||[]).join(','));
+ const clients=create('div');form.append(create('h3','Клиенты / учётные данные'),clients);
+ let records=structuredClone(settings.clients||settings.accounts||[]);
+ if(!records.length&&i<0)records=[{}];
+ function drawClients(){clients.replaceChildren();records.forEach((c,j)=>{const row=create('div',undefined,'grid2');const id=field(row,'UUID / пользователь',c.id||c.user||'');const pw=field(row,'Пароль',c.password||c.pass||'');const email=field(row,'Метка',c.email||'');const flow=field(row,'Flow',c.flow||'',['','xtls-rprx-vision']);id.oninput=()=>{c.id=id.value;c.user=id.value};pw.oninput=()=>{c.password=pw.value;c.pass=pw.value};email.oninput=()=>c.email=email.value;flow.onchange=()=>c.flow=flow.value;row.append(button('UUID',()=>{id.value=crypto.randomUUID();id.oninput()}),button('Пароль',()=>{pw.value=hexSecret();pw.oninput()}),button('Удалить клиента',()=>{records.splice(j,1);drawClients()}));clients.append(row)})}
+ drawClients();form.append(button('+ Клиент',()=>{records.push({});drawClients()}));
+ const method=field(grid,'Shadowsocks cipher',settings.method||'aes-256-gcm',['aes-256-gcm','aes-128-gcm','chacha20-poly1305']);
+ const ssPassword=field(grid,'Shadowsocks пароль',settings.password||'');
+ form.append(button('Сохранить в черновик',()=>{try{
+ const p=Number(port.value);if(!Number.isInteger(p)||p<1||p>65535)throw Error('Некорректный порт');
+ const proto=protocol.value;if(!['vless','vmess','trojan','shadowsocks','socks','http'].includes(proto))throw Error('Этот протокол редактируется через JSON');
+ let st=old.protocol===proto?{...settings}:{};
+ if(['vless','vmess'].includes(proto)){st.clients=records.map(c=>({id:c.id||'',email:c.email||'',...(proto==='vless'&&c.flow?{flow:c.flow}:{})}));if(st.clients.some(c=>!c.id))throw Error('Укажите UUID клиентов');if(proto==='vless')st.decryption='none'}
+ if(proto==='trojan')st.clients=records.map(c=>({password:c.password||'',email:c.email||''}));
+ if(proto==='shadowsocks'){st.method=method.value;st.password=ssPassword.value}
+ if(['socks','http'].includes(proto)){st.accounts=records.filter(c=>c.user||c.id).map(c=>({user:c.user||c.id,pass:c.pass||c.password||''}));if(proto==='socks')st.auth=st.accounts.length?'password':'noauth'}
+ const ss={...stream,network:network.value,security:security.value};
+ const transportKeys={ws:'wsSettings',grpc:'grpcSettings',httpupgrade:'httpupgradeSettings',xhttp:'xhttpSettings'};
+ if(transportKeys[network.value]){const k=transportKeys[network.value];ss[k]={...ss[k],[network.value==='grpc'?'serviceName':'path']:path.value}}
+ if(security.value==='tls'){if(!cert.value||!key.value)throw Error('Укажите файлы TLS');ss.tlsSettings={...stream.tlsSettings,serverName:domain.value,certificates:[{certificateFile:cert.value,keyFile:key.value}]}}
+ if(security.value==='reality'){if(!dest.value||!privateKey.value||!sni.value)throw Error('Заполните REALITY');ss.realitySettings={...stream.realitySettings,target:dest.value,privateKey:privateKey.value,serverNames:sni.value.split(',').map(x=>x.trim()),shortIds:short.value.split(',').map(x=>x.trim())}}
+ const item={...old,tag:tag.value,listen:listen.value,port:p,protocol:proto,settings:st,streamSettings:ss};if(i<0)config.inbounds.push(item);else config.inbounds[i]=item;form.hidden=true;draw();flash('Черновик изменён. Проверьте и примените конфигурацию.');
+ }catch(e){flash(e.message,true)}},'primary'),button('Отмена',()=>form.hidden=true));
+ }
+ draw();form.hidden=true;const tools=create('div',undefined,'toolbar');tools.append(button('Проверить',()=>act(()=>request('xray/validate','POST',{content:JSON.stringify(config,null,2)}))),button('Применить',save,'primary'));box.append(tools);view.replaceChildren(box,form);
+ }catch(e){view.replaceChildren(create('div',e.message,'notice'))}
+}
+async function telemt(){
+ const view=root();try{const data=await request('telemt');const box=create('section',undefined,'box');box.append(create('h2','MTProto / Telemt'),create('p','TLS-домен маскировки и адрес подключения — разные параметры. Изменения применяются к установленному Telemt.','muted'));
+ const grid=create('div',undefined,'grid2');box.append(grid);const domain=field(grid,'TLS-домен маскировки',data.domain),port=field(grid,'Порт',data.port,null,'number'),secret=field(grid,'Секрет пользователя hello',data.users.hello||''),host=field(grid,'Публичный адрес VPS',location.hostname);
+ const link=create('input');link.readOnly=true;link.className='full';const update=()=>{const encoded=Array.from(new TextEncoder().encode(domain.value),b=>b.toString(16).padStart(2,'0')).join('');link.value='tg://proxy?server='+encodeURIComponent(host.value)+'&port='+encodeURIComponent(port.value)+'&secret=ee'+secret.value+encoded};for(const f of [domain,port,secret,host])f.oninput=update;update();
+ box.append(button('Новый секрет',()=>{secret.value=hexSecret();update()}),create('h3','Ссылка подключения (по текущим полям)'),link,button('Копировать',()=>navigator.clipboard.writeText(link.value).catch(e=>flash(e.message,true))),button('Сохранить и перезапустить',async()=>{if(confirm('Применить настройки Telemt?'))await act(()=>request('telemt/apply','POST',{domain:domain.value,port:Number(port.value),secret:secret.value}))},'primary'));view.replaceChildren(box);
+ }catch(e){view.replaceChildren(create('div',e.message,'notice'))}
+}
