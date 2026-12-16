@@ -310,16 +310,6 @@ def validate_stream_compatibility(config):
         tag = str(inbound.get('tag', 'inbound'))[:100]
         if network in VISUAL_NETWORKS and security == 'reality' and network not in REALITY_NETWORKS:
             raise ActionError(f'{tag}: REALITY доступен только для TCP/RAW, XHTTP и gRPC, а не {network}.')
-        if inbound.get('protocol') == 'vless' and network in VISUAL_NETWORKS:
-            settings = inbound.get('settings') or {}
-            if not isinstance(settings, dict):
-                continue
-            flows = [settings.get('flow')]
-            for client in (settings.get('clients') or settings.get('users') or []):
-                if isinstance(client, dict):
-                    flows.append(client.get('flow'))
-            if 'xtls-rprx-vision' in flows and (network not in ('tcp', 'raw') or security not in ('tls', 'reality')):
-                raise ActionError(f'{tag}: для Vision в визуальном редакторе используйте TCP/RAW с TLS или REALITY либо уберите Flow.')
 
 def normalize_reality_host(value):
     if not isinstance(value, str) or not 1 <= len(value) <= 512:
