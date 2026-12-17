@@ -137,9 +137,18 @@ async function subscriptionPage(){
  const table=create('table',undefined,'inbound-table'),head=create('tr');
  for(const label of ['Имя','Статус','UUID','Inbound','Действия'])head.append(create('th',label));table.append(head);
  for(const record of data.subscriptions){
- const row=create('tr'),actions=create('td'),status=record.enabled?(record.count?'Активна':'Нет доступных ключей'):'Отключена';
- row.append(create('td',record.name),create('td',status+(record.missing?.length?' · отсутствуют: '+record.missing.join(', '):'')),create('td',record.uuid),create('td',record.tags.join(', ')));
- actions.append(button('Правка',()=>edit(record)),button('Ссылки',()=>exports(record)),button('Удалить',async()=>{
+ const row=create('tr'),actions=create('td'),status=record.limitReason?'🚨 '+record.limitReason:record.enabled?(record.count?'Активна':'Нет доступных ключей'):'Отключена';
+ const state=create('td',status+(record.missing?.length?' · отсутствуют: '+record.missing.join(', '):''));
+ state.append(create('p','Трафик: '+(((record.usageUp||0)+(record.usageDown||0))/1e9).toFixed(2)+' / '+(record.trafficGb||'∞')+' ГБ','small'));
+ if(record.expires)state.append(create('p','До '+record.expires+' UTC','small'));
+ if(record.hwidLimit)state.append(create('p','HWID: '+(record.deviceCount||0)+' / '+record.hwidLimit,'small'));
+ if(record.ipLimit)state.append(create('p','IP: '+(record.onlineIps??'—')+' / '+record.ipLimit,'small'));
+ row.append(create('td',record.name),state,create('td',record.uuid),create('td',record.tags.join(', ')));
+ actions.append(button('Правка',()=>edit(record)),button('Ссылки',()=>exports(record)),button('Сброс лимитов',async()=>{
+ if(!confirm('Сбросить накопленный трафик, зарегистрированные HWID и блокировку IP? Дата окончания не изменится.'))return;
+ const result=await act(()=>request('subscription/save','POST',{operation:'reset_limits',id:record.id}));
+ if(result&&view.isConnected){data=result;draw()}
+ }),button('Удалить',async()=>{
  if(!confirm('Удалить подписку и её клиентские ключи из Xray?'))return;
  const result=await act(()=>request('subscription/save','POST',{operation:'delete',id:record.id}));
  if(result&&view.isConnected){data=result;draw()}
@@ -157,6 +166,15 @@ async function subscriptionPage(){
  const enabled=field(grid,'Состояние',String(record?.enabled??true),['true','false']);
  enabled.options[0].textContent='Включена';enabled.options[1].textContent='Отключена';
  form.append(grid,create('p','Пустой путь создаёт случайный адрес /v2/api/…; можно задать собственный полный путь, последний сегмент 10–64 латинских символа/цифры. Не используйте предсказуемые токены.','muted'));
+ const limits=create('fieldset');limits.append(create('legend','Лимиты подписки'));
+ const limitsGrid=create('div',undefined,'grid2');
+ const trafficGb=field(limitsGrid,'Трафик, ГБ (0 = без лимита)',record?.trafficGb||0,null,'number');
+ const expires=field(limitsGrid,'Действует по дату (UTC)',record?.expires||'',null,'date');
+ const hwidLimit=field(limitsGrid,'HWID (0 = без лимита)',record?.hwidLimit||0,null,'number');
+ const ipLimit=field(limitsGrid,'Активные IP (0 = без лимита)',record?.ipLimit||0,null,'number');
+ for(const [input,max] of [[trafficGb,1000000],[hwidLimit,100],[ipLimit,100]]){input.min='0';input.max=String(max);input.step='1'}
+ limits.append(limitsGrid,create('p','Трафик и IP измеряются Xray примерно каждые 15 секунд. При превышении отключаются ключи подписки; для HWID ограничивается выдача новым устройствам. HWID передаёт сам клиент, это не криптографическая привязка.','muted'));
+ form.append(limits);
  const picker=create('div',undefined,'subscription-picker');
  const search=field(picker,'Поиск inbound','');search.placeholder='Название, протокол, порт, транспорт';
  const selectControls=create('div',undefined,'subscription-select-toolbar');
@@ -193,14 +211,16 @@ async function subscriptionPage(){
  const tags=compatible.filter(row=>row.input.checked).map(row=>row.input.value);
  if(!name.value.trim()||!tags.length){flash('Введите имя и выберите хотя бы один inbound.',true);return}
  if(!confirm('Применить изменения и перезапустить Xray?'))return;
- const result=await act(()=>request('subscription/save','POST',{operation:record?'edit':'create',id:record?.id,name:name.value.trim(),path:path.value.trim(),enabled:enabled.value==='true',tags}));
+ const quota={trafficGb:Number(trafficGb.value),expires:expires.value,hwidLimit:Number(hwidLimit.value),ipLimit:Number(ipLimit.value)};
+ if(![[quota.trafficGb,1000000],[quota.hwidLimit,100],[quota.ipLimit,100]].every(([v,max])=>Number.isInteger(v)&&v>=0&&v<=max)){flash('Проверьте числовые лимиты.',true);return}
+ const result=await act(()=>request('subscription/save','POST',{operation:record?'edit':'create',id:record?.id,name:name.value.trim(),path:path.value.trim(),enabled:enabled.value==='true',tags,...quota}));
  if(result&&view.isConnected){data=result;editing=false;form.hidden=true;draw()}
  },'primary'),button('Отмена',()=>{editing=false;form.hidden=true}));
  form.append(footer);form.scrollIntoView({block:'start'});
  }
  function exports(record){
  const panel=create('section',undefined,'box');panel.append(create('h2','Ссылки — '+record.name));
- if(!record.enabled||!record.count){panel.append(create('p','Подписка не выдаёт действующих ключей.','notice'),button('Закрыть',()=>panel.remove()));view.append(panel);return}
+ if(record.limitReason||!record.count)panel.append(create('p','Подписка не выдаёт действующих ключей: '+(record.limitReason||'нет доступных подключений'),'notice'));
  const output=create('textarea',undefined,'link');output.readOnly=true;output.value=record.url;
  const qr=create('img',undefined,'qr-code');qr.alt='QR подписки';qr.hidden=true;
  let format='links';
