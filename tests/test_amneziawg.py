@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from test_mvp import load  # sets the test runner's backend import path
 
 import amneziawg
 import native_vpn as native
