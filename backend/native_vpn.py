@@ -417,7 +417,7 @@ def trust_export(state,name):
     with tempfile.TemporaryDirectory() as tmp:
         config=Path(tmp)/'vpn.toml';config.write_text(vpn)
         tls=Path(tmp)/'hosts.toml';tls.write_text(hosts)
-        result=cmd(str(TRUST_BINARY),str(config),str(tls),'-c',name,'-a',protocols.endpoint(state['host'],state['port']))
+        result=cmd(str(TRUST_BINARY),str(config),str(tls),'-c',name,'-a',protocols.endpoint(state['host'],state['port']),'--format','toml')
     if not result or len(result)>100_000: raise ValueError('Не получен клиентский конфиг.')
     return {'filename':name+'.toml','content':result.decode('utf-8')}
 
