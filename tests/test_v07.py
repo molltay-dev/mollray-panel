@@ -107,9 +107,10 @@ class ProvisionTests(unittest.TestCase):
                 with self.assertRaises(provision.ProvisionError):provision.install_psiphon()
                 cmd.assert_not_called()
             path.write_text('BIND=127.0.0.1\nSOCKS_PORT=1080\n')
-            with patch.object(provision,'PSIPHON_ENV',path),patch.object(provision,'command') as cmd:
+            with patch.object(provision,'PSIPHON_ENV',path),patch.object(provision,'active',return_value=True),patch.object(provision,'psiphon_probe') as probe,patch.object(provision,'command') as cmd:
                 provision.install_psiphon()
-                cmd.assert_called_once_with('systemctl','enable','--now','vps-psiphon',timeout=60)
+                probe.assert_called_once_with('127.0.0.1',1080)
+                cmd.assert_not_called()
     def test_install_job_separate_from_update(self):
         with patch.object(provision,'active',return_value=False),patch.object(provision,'command') as cmd:
             self.assertTrue(provision.start()['ok'])
@@ -123,3 +124,36 @@ class ProvisionTests(unittest.TestCase):
                 state=provision.read_status()
             self.assertEqual(state['web']['state'],'failed')
             self.assertEqual(state['psiphon']['state'],'success')
+
+
+    def test_web_probe_rejects_decoy_even_if_status_200(self):
+        from unittest.mock import MagicMock
+        response=MagicMock()
+        response.status=200
+        response.getheader.return_value='text/html'
+        response.read.return_value=b'<html>site</html>'
+        with patch.object(provision.http.client,'HTTPConnection') as conn:
+            conn.return_value.getresponse.return_value=response
+            with self.assertRaises(provision.ProvisionError):
+                provision.web_probe(DOMAIN,PATH,18080,'a'*32)
+            response.getheader.return_value=provision.RECOVERY_MEDIA
+            response.read.return_value=json.dumps({'v':1,'bootstrap':'a'*43}).encode()
+            provision.web_probe(DOMAIN,PATH,18080,'a'*32)
+            args=conn.return_value.request.call_args
+            import hmac
+            expected=base64.urlsafe_b64encode(hmac.new(b'\xdd'+bytes.fromhex('a'*32),b'tdesktop-web-proxy-bridge-v2\n'+DOMAIN.encode()+b'\n'+PATH.encode(),hashlib.sha256).digest()).decode().rstrip('=')
+            self.assertEqual(args.args[1],'/'+PATH+'/?bridge='+expected)
+            self.assertEqual(args.kwargs['headers']['Accept'],provision.RECOVERY_MEDIA)
+
+    def test_psiphon_probe_uses_socks_remote_dns_and_no_bypass(self):
+        with patch.object(provision,'command') as cmd:
+            provision.psiphon_probe('127.0.0.1',29080)
+            self.assertIn('socks5h://127.0.0.1:29080',cmd.call_args.args)
+            self.assertEqual(cmd.call_args.args[1:4],('-fsS','--noproxy',''))
+        with patch.object(provision,'command',side_effect=provision.ProvisionError('curl failed')):
+            with self.assertRaises(provision.ProvisionError):provision.psiphon_probe('127.0.0.1',29080)
+
+    def test_active_psiphon_is_not_healthy_without_https(self):
+        with patch.object(provision,'psiphon_endpoint',return_value=('127.0.0.1',1080)),patch.object(provision,'active',return_value=True),patch.object(provision,'psiphon_probe',side_effect=provision.ProvisionError('no tunnel')) as probe,patch.object(provision.time,'sleep'):
+            with self.assertRaises(provision.ProvisionError):provision.wait_psiphon()
+            self.assertEqual(probe.call_count,5)
