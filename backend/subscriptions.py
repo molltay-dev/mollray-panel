@@ -15,6 +15,8 @@ import string
 import tempfile
 import urllib.parse
 import uuid
+from datetime import datetime, timezone
+import time
 
 STATE = Path('/var/lib/mollray-subscriptions/feeds.json')
 ENV = Path('/etc/mollray/panel.env')
@@ -84,7 +86,7 @@ def find_public(path):
     if not isinstance(path,str) or len(path)>180:
         return None
     for record in load():
-        if secrets.compare_digest(record['path'],path) and record.get('enabled',True) and record.get('feed'):
+        if secrets.compare_digest(record['path'],path) and (record.get('feed') or limit_reason(record) or not record.get('enabled',True)):
             return record
     return None
 
@@ -194,6 +196,92 @@ def attach_clients(config,record):
                 client['flow']='xtls-rprx-vision' if network(inbound)=='tcp' and sec in ('tls','reality') else ''
         settings.setdefault(key,[]).append(client)
 
+# Limits are additive to older registry records. Zero means unlimited.
+LIMIT_FIELDS=('trafficGb','expires','hwidLimit','ipLimit')
+
+def limits_for(request,old=None):
+    old=old or {}
+    result={}
+    for key,maximum in [('trafficGb',1000000),('hwidLimit',100),('ipLimit',100)]:
+        value=request.get(key,old.get(key,0))
+        if type(value) is not int or not 0<=value<=maximum:
+            raise SubscriptionError(f'{key}: целое число 0–{maximum}.')
+        result[key]=value
+    expiry=request.get('expires',old.get('expires',''))
+    if expiry:
+        if not isinstance(expiry,str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}',expiry):
+            raise SubscriptionError('Дата: ГГГГ-ММ-ДД.')
+        try: datetime.strptime(expiry,'%Y-%m-%d')
+        except ValueError as error: raise SubscriptionError('Некорректная дата.') from error
+    elif expiry!='':
+        raise SubscriptionError('Некорректная дата.')
+    result['expires']=expiry
+    return result
+
+def expiry_timestamp(record):
+    expiry=record.get('expires','')
+    return int(datetime.strptime(expiry,'%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp())+86400 if expiry else 0
+
+def limit_reason(record,now=None):
+    if not record.get('enabled',True):
+        return 'Подписка отключена'
+    now=time.time() if now is None else now
+    expiry=expiry_timestamp(record)
+    if expiry and now>=expiry: return 'Срок подписки истёк'
+    traffic=record.get('trafficGb',0)
+    if traffic and record.get('usageUp',0)+record.get('usageDown',0)>=traffic*1000000000:
+        return 'Лимит трафика исчерпан'
+    ips=record.get('ipLimit',0)
+    if ips and record.get('ipPeakViolation',0)>ips:
+        return 'Превышен лимит IP'
+    return None
+
+def authorize_device(record,hwid,head=False):
+    """HWID is client-reported; this controls feed downloads, not tunnel authentication."""
+    limit=record.get('hwidLimit',0)
+    if not limit: return None,False
+    if not isinstance(hwid,str) or not re.fullmatch(r'[\x21-\x7e]{1,256}',hwid):
+        return 'Клиент не передал HWID',False
+    token=hashlib.sha256((record['id']+'\0'+hwid).encode()).hexdigest()
+    devices=record.setdefault('devices',[])
+    if token in devices: return None,False
+    if len(devices)>=limit: return 'Превышен лимит HWID',False
+    if not head: devices.append(token)
+    return None,not head
+
+def warning_feed(reason,json_format=False):
+    # No real credential or actual server address is disclosed.
+    label='🚨 '+reason
+    if json_format:
+        profile={'remarks':label,'log':{'loglevel':'warning'},
+                 'inbounds':[{'tag':'socks','listen':'127.0.0.1','port':10808,'protocol':'socks'}],
+                 'outbounds':[{'tag':'blocked','protocol':'blackhole'}]}
+        return json.dumps([profile],ensure_ascii=False,separators=(',',':')).encode()
+    obj={'v':'2','ps':label,'add':'0.0.0.0','port':'1','id':'00000000-0000-4000-8000-000000000000',
+         'aid':'0','scy':'auto','net':'tcp','type':'none','host':'','path':'','tls':''}
+    link='vmess://'+base64.b64encode(json.dumps(obj,ensure_ascii=False,separators=(',',':')).encode()).decode()
+    return base64.b64encode((link+'\n').encode())
+
+def usage_header(record):
+    return 'upload={}; download={}; total={}; expire={}'.format(
+        record.get('usageUp',0),record.get('usageDown',0),record.get('trafficGb',0)*1000000000,expiry_timestamp(record))
+
+def remove_blocked_clients(config,records):
+    for record in records:
+        if limit_reason(record): remove_clients(config,record)
+
+def update_counters(record,generation,up,down,ip_count):
+    """Consume non-resetting counters; persist baseline across agent restarts."""
+    same=record.get('statsGeneration')==generation
+    for value,last,total in [(up,'lastUp','usageUp'),(down,'lastDown','usageDown')]:
+        previous=record.get(last,0) if same else 0
+        record[total]=record.get(total,0)+(value-previous if value>=previous else value)
+        record[last]=value
+    record['statsGeneration']=generation
+    record['onlineIps']=ip_count
+    if record.get('ipLimit',0) and ip_count>record['ipLimit']:
+        record['ipPeakViolation']=max(record.get('ipPeakViolation',0),ip_count)
+
 def mutate(config,records,request,domain,panel_path):
     action=request.get('operation')
     record_id=request.get('id')
@@ -202,6 +290,12 @@ def mutate(config,records,request,domain,panel_path):
         if not old: raise SubscriptionError('Подписка не найдена.')
         remove_clients(config,old)
         return [r for r in records if r['id']!=record_id]
+    if action=='reset_limits':
+        if not old: raise SubscriptionError('Подписка не найдена.')
+        old.update(usageUp=0,usageDown=0,devices=[],ipPeakViolation=0)
+        remove_clients(config,old)
+        if not limit_reason(old): attach_clients(config,old)
+        return records
     if action not in ('create','edit'):
         raise SubscriptionError('Неизвестная операция подписки.')
     if action=='edit' and not old:
@@ -221,9 +315,9 @@ def mutate(config,records,request,domain,panel_path):
     enabled=request.get('enabled',True)
     if type(enabled) is not bool: raise SubscriptionError('Некорректный статус подписки.')
     record=dict(old or {'id':uuid.uuid4().hex,'uuid':str(uuid.uuid4()),'password':secrets.token_hex(24)})
-    record.update(name=name.strip(),path=path,tags=tags,enabled=enabled)
+    record.update(name=name.strip(),path=path,tags=tags,enabled=enabled,**limits_for(request,old))
     if old: remove_clients(config,old)
-    if enabled: attach_clients(config,record)
+    if not limit_reason(record): attach_clients(config,record)
     return [r for r in records if r is not old]+[record]
 
 def build_link(inbound,client,domain,key_lookup):
@@ -290,7 +384,7 @@ def project(config,records,domain,key_lookup):
         links=[];missing=[]
         for tag in record['tags']:
             inbound=known.get(tag)
-            if not record.get('enabled',True):
+            if limit_reason(record):
                 break
             if inbound is None:
                 missing.append(tag);continue
@@ -304,9 +398,9 @@ def project(config,records,domain,key_lookup):
     return result
 
 def admin_list(config,records,domain):
-    keys=('id','uuid','name','path','tags','enabled','count','missing')
+    keys=('id','uuid','name','path','tags','enabled','count','missing','trafficGb','expires','hwidLimit','ipLimit','usageUp','usageDown','onlineIps')
     return {'ok':True,'domain':domain,'inbounds':inventory_all(config),
-            'subscriptions':[dict({k:r.get(k) for k in keys},url='https://'+domain+r['path']) for r in records]}
+            'subscriptions':[dict({k:r.get(k) for k in keys},url='https://'+domain+r['path'],limitReason=limit_reason(r),deviceCount=len(r.get('devices',[]))) for r in records]}
 
 
 def client_config_from_link(link):
