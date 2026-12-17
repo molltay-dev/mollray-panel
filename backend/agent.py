@@ -719,6 +719,33 @@ def egress_action(request):
         new=egress.apply(config,request,integration['psiphon'])
         return apply_xray(json.dumps(new,ensure_ascii=False,indent=2),request['revision'])
 
+def xray_health():
+    """Read-only local service and socket diagnostics, not a tunnel test."""
+    with LOCK:
+        cfg=json.loads(XRAY_CONFIG.read_text())
+        state=run('systemctl','is-active','xray',timeout=5)['message'].split('\n')[0]
+        sockets=run('ss','-H','-lntup',timeout=5)
+        rows=[]
+        for item in cfg.get('inbounds',[]):
+            if not isinstance(item,dict): continue
+            port=item.get('port')
+            net=(item.get('streamSettings') or {}).get('network','tcp')
+            transport='udp' if net in ('kcp','mkcp') else 'tcp'
+            proto=item.get('protocol','')
+            if type(port) is not int:
+                result='Нестандартный порт: нужна ручная проверка'
+            elif not sockets['ok']:
+                result='Список сокетов недоступен'
+            else:
+                found=False
+                for line in sockets['message'].splitlines():
+                    fields=line.split()
+                    if len(fields)>5 and fields[0]==transport and fields[4].endswith(':'+str(port)) and '"xray"' in line:
+                        found=True
+                result=('Xray слушает '+transport.upper() if found else 'Сокет Xray не найден; проверьте журнал и адрес привязки')
+            rows.append({'tag':item.get('tag','—'),'protocol':proto,'port':port,'result':result})
+        return {'ok':True,'state':state,'inbounds':rows}
+ 
 def dispatch(request):
     if not isinstance(request, dict):
         raise ActionError('Некорректный запрос.')
@@ -745,6 +772,7 @@ def dispatch(request):
         if not XRAY_CONFIG.is_file(): raise ActionError('Конфиг Xray не найден.')
         raw = XRAY_CONFIG.read_bytes()
         return {'ok': True, 'content': raw.decode('utf-8'), 'revision': hashlib.sha256(raw).hexdigest()}
+    if action == 'xray_health': return xray_health()
     if action == 'xray_validate': return validate_xray(request.get('content'))
     if action == 'xray_apply': return apply_xray(request.get('content'), request.get('revision'))
     if action == 'site_read':
