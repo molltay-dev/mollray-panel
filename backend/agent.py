@@ -725,11 +725,12 @@ def routing_action(request):
         config=json.loads(raw)
         revision=hashlib.sha256(raw).hexdigest()
         action=request['action']
+        psiphon=integration_status()['psiphon']
         if action=='routing_read':
-            return {'ok':True,**egress.routing_read(config),'revision':revision}
+            return {'ok':True,**egress.routing_read(config,psiphon),'revision':revision}
         if request.get('revision')!=revision:
             raise ActionError('Конфигурация изменилась. Обновите страницу маршрутизации.')
-        new=egress.routing_apply(config,request)
+        new=egress.routing_apply(config,request,psiphon)
         content=json.dumps(new,ensure_ascii=False,indent=2)
         if action=='routing_validate':
             return validate_xray(content)
