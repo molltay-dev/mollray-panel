@@ -54,7 +54,7 @@ def command(*args,timeout=30):
     if result.returncode:
         # Keep upstream output in the root journal, not the public/admin API.
         print(result.stdout[-6000:],flush=True)
-        raise ProvisionError(f'{args[0]}: код {result.returncode}')
+        raise ProvisionError(f'{Path(args[0]).name}: код {result.returncode}; подробности в журнале mollray-integrations.')
     return result.stdout.strip()
 
 def active(unit):
@@ -339,33 +339,83 @@ WantedBy=multi-user.target
         raise
     return 'WEB: authenticated recovery через backend и HTTPS работает. Передача Telegram требует клиентской проверки.'
 
+def psiphon_endpoint():
+    fields=dict(line.split('=',1) for line in PSIPHON_ENV.read_text().splitlines() if re.fullmatch(r'(BIND|SOCKS_PORT|PUBLISH_HTTP)=[A-Za-z0-9.:_-]+',line))
+    try:
+        addr=ipaddress.ip_address(fields.get('BIND',''))
+        private=addr.is_loopback or (addr.version==4 and any(addr in ipaddress.ip_network(n) for n in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16'))) or (addr.version==6 and addr in ipaddress.ip_network('fc00::/7'))
+        port=int(fields.get('SOCKS_PORT','0'))
+        if not private or not 1<=port<=65535: raise ValueError()
+    except ValueError as error:
+        raise ProvisionError('Psiphon не имеет безопасного приватного SOCKS-адреса.') from error
+    return str(addr),port
+
+def psiphon_probe(address,port):
+    """Real HTTPS transfer over SOCKS, with remote DNS and no environment bypass."""
+    host='['+address+']' if ':' in address else address
+    try:
+        command('curl','-fsS','--noproxy','','--proxy','socks5h://'+host+':'+str(port),
+                '--connect-timeout','8','--max-time','15','-o','/dev/null',
+                'https://example.com/',timeout=18)
+    except (OSError,ValueError,subprocess.SubprocessError) as error:
+        raise ProvisionError('SOCKS Psiphon не передал HTTPS-трафик. См. journalctl -u vps-psiphon.') from error
+
+def wait_psiphon():
+    address,port=psiphon_endpoint()
+    for _ in range(5):
+        if active('vps-psiphon'):
+            try:
+                psiphon_probe(address,port)
+                return
+            except ProvisionError: pass
+        time.sleep(3)
+    raise ProvisionError('Psiphon не прошёл сквозную SOCKS/HTTPS проверку. См. journalctl -u vps-psiphon.')
+
+def download_psiphon_installer(tmp):
+    script=tmp/'psiphon_install.sh'
+    download('https://raw.githubusercontent.com/Chara-Freedom/vps-psiphon/'+PSIPHON_REF+'/psiphon_install.sh',script,2_000_000)
+    data=script.read_bytes()
+    blob=hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
+    if blob!=PSIPHON_BLOB: raise ProvisionError('Идентификатор upstream installer не совпадает.')
+    return script
+
 def install_psiphon():
-    if PSIPHON_ENV.exists():
-        fields=dict(line.split('=',1) for line in PSIPHON_ENV.read_text().splitlines() if re.fullmatch(r'(BIND|SOCKS_PORT)=[A-Za-z0-9.:_-]+',line))
-        try:
-            address=ipaddress.ip_address(fields.get('BIND',''))
-            private=address.is_loopback or (address.version==4 and any(address in ipaddress.ip_network(n) for n in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16'))) or (address.version==6 and address in ipaddress.ip_network('fc00::/7'))
-            if not private or not 1<=int(fields.get('SOCKS_PORT','0'))<=65535: raise ValueError()
-        except ValueError as error:
-            raise ProvisionError('Существующий Psiphon не имеет безопасного приватного SOCKS-адреса.') from error
-        command('systemctl','enable','--now','vps-psiphon',timeout=60)
-        return 'Существующий Psiphon запущен; настройки сохранены.'
-    if not Path('/dev/net/tun').exists(): raise ProvisionError('На VPS нет /dev/net/tun.')
+    existing=PSIPHON_ENV.exists()
+    if existing:
+        address,port=psiphon_endpoint()
+        if active('vps-psiphon'):
+            try:
+                psiphon_probe(address,port)
+                return 'Psiphon уже работает: HTTPS через SOCKS проверен.'
+            except ProvisionError: pass
+    if not Path('/dev/net/tun').exists():
+        subprocess.run(['modprobe','tun'],check=False,timeout=10)
+    if not Path('/dev/net/tun').is_char_device(): raise ProvisionError('На VPS недоступен /dev/net/tun.')
     import shutil
     if not shutil.which('docker'):
         command('apt-get','update',timeout=300)
         command('apt-get','install','-y','--no-install-recommends','docker.io',timeout=600)
     command('systemctl','enable','--now','docker',timeout=60)
+    if existing:
+        # Retry an interrupted installation using the upstream repair mode, which
+        # preserves stored settings; do not overwrite existing configuration.
+        try:
+            command('systemctl','enable','--now','vps-psiphon',timeout=60)
+            wait_psiphon()
+            return 'Psiphon запущен, HTTPS через SOCKS проверен.'
+        except (OSError,ValueError,subprocess.SubprocessError): pass
     with tempfile.TemporaryDirectory() as tmp:
-        script=Path(tmp)/'psiphon_install.sh'
-        download('https://raw.githubusercontent.com/Chara-Freedom/vps-psiphon/'+PSIPHON_REF+'/psiphon_install.sh',script,2_000_000)
-        data=script.read_bytes()
-        blob=hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
-        if blob!=PSIPHON_BLOB: raise ProvisionError('Идентификатор upstream installer не совпадает.')
-        command('/bin/bash',str(script),'--bind-loopback','--no-http','--bulk-test-mb','0',timeout=600)
-    if not PSIPHON_ENV.exists() or not active('vps-psiphon'):
-        raise ProvisionError('Psiphon не подтвердил запуск.')
-    return 'Psiphon установлен, SOCKS на loopback; маршруты Xray не изменены.'
+        script=download_psiphon_installer(Path(tmp))
+        args=['--update'] if existing else ['--bind-loopback','--no-http','--bulk-test-mb','0']
+        if not existing:
+            # 1080 is frequently already occupied by an Xray inbound. Allocate
+            # one free loopback port and persist it through upstream settings.
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1',0))
+                args+=['--socks-port',str(sock.getsockname()[1])]
+        command('/bin/bash',str(script),*args,timeout=600)
+    wait_psiphon()
+    return 'Psiphon установлен, HTTPS через SOCKS проверен; маршруты Xray не изменены.'
 
 def managed_web_status():
     if not WEB_CONFIG.exists(): return None
