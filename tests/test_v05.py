@@ -420,6 +420,37 @@ class DeploymentTests(unittest.TestCase):
                 updater.worker(sha)
             self.assertEqual(state.call_args.args[0]['state'],'failed')
             self.assertIn('127',state.call_args.args[0]['message'])
+    def test_existing_web_and_psiphon_detection_never_executes_env(self):
+        agent=load('backend/agent.py','mollray_integrations_test')
+        with tempfile.TemporaryDirectory() as tmp:
+            telemt=Path(tmp)/'telemt.toml'
+            psiphon=Path(tmp)/'psiphon'
+            telemt.write_text('[access.users]\nalice = "0123456789abcdef0123456789abcdef"\n[[server.listeners]]\nip = "127.0.0.1"\nport = 18080\ntransport = "web"\n[web]\nenabled = true\n[[web.vhosts]]\nhost = "proxy.example.com"\nbase_path = "telegram/web"\n[[web.vhosts.profiles]]\nuser = "alice"\nsecret_mode = "dd"\n')
+            psiphon.write_text('BIND=127.0.0.1\nSOCKS_PORT=1080\nVERSION=1.5\nEGRESS_REGION=DE\nUNTRUSTED=$(touch /tmp/mollray-test-bad)\n')
+            with patch.object(agent,'TELEMT_CONFIG',telemt),patch.object(agent,'PSIPHON_ENV',psiphon),patch.object(agent,'run',return_value={'message':'active'}) as command:
+                data=agent.integration_status()
+                command.assert_called_once_with('systemctl','is-active','vps-psiphon',timeout=5)
+                self.assertEqual(data['psiphon']['outbound']['settings']['servers'][0],{'address':'127.0.0.1','port':1080})
+                link=data['telemtWeb']['vhosts'][0]['links'][0]['url']
+                q=parse_qs(urlsplit(link).query)
+                self.assertEqual(q['server'],['proxy.example.com/telegram/web'])
+                token=q['secret'][0]
+                self.assertEqual(base64.urlsafe_b64decode(token+'='*(-len(token)%4)),b'\x70\xdd'+bytes.fromhex('0123456789abcdef0123456789abcdef'))
+                psiphon.write_text('BIND=0.0.0.0\nSOCKS_PORT=1080\n')
+                self.assertIsNone(agent.integration_status()['psiphon']['outbound'])
+    def test_expiry_monitor_does_not_start_stopped_xray(self):
+        agent=load('backend/agent.py','mollray_stopped_test')
+        with tempfile.TemporaryDirectory() as tmp:
+            file=Path(tmp)/'xray.json'
+            cfg=config()
+            records=create_record(cfg,['raw'])
+            records[0]['expires']='2000-01-01'
+            file.write_text(json.dumps(cfg))
+            with patch.object(agent,'XRAY_CONFIG',file),patch.object(agent,'BACKUPS',Path(tmp)/'backups'),patch.object(subs,'STATE',Path(tmp)/'feeds.json'),patch.object(subs,'load',return_value=records),patch.object(subs,'site_settings',return_value=(DOMAIN,'')),patch.object(subs,'publish'),patch.object(agent,'validate_xray',return_value={'ok':True}),patch.object(agent,'run',return_value={'ok':False,'message':'inactive','code':3}) as command:
+                agent.enforce_subscription_limits()
+                self.assertEqual(len(json.loads(file.read_text())['inbounds'][0]['settings']['clients']),1)
+                self.assertFalse(any(c.args[:2]==('systemctl','restart') for c in command.call_args_list))
+                self.assertFalse(any(c.args[:2]==('systemctl','enable') for c in command.call_args_list))
     def test_metrics_actual_linux_fields(self):
         sample=metrics.sample()
         self.assertGreater(sample['memory']['total'],0)
