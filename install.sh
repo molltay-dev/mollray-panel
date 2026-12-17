@@ -162,7 +162,7 @@ chmod 0600 "$PANEL_PASS"
 COMMIT=$(curl -fsSL --retry 3 https://api.github.com/repos/molltay-dev/mollray-panel/commits/main | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])')
 [[ $COMMIT =~ ^[0-9a-f]{40}$ ]] || fail 'GitHub не вернул корректный SHA.'
 SOURCE="https://raw.githubusercontent.com/molltay-dev/mollray-panel/$COMMIT"
-for f in server.py agent.py subscriptions.py metrics.py updater.py deploy.py provision.py egress.py; do
+for f in server.py agent.py subscriptions.py metrics.py updater.py deploy.py provision.py egress.py protocols.py native_vpn.py; do
   curl -fsSL --retry 3 "$SOURCE/backend/$f" -o "$APP_DIR/$f"
   chmod 0755 "$APP_DIR/$f"
 done
