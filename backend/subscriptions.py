@@ -304,3 +304,66 @@ def admin_list(config,records,domain):
     keys=('id','uuid','name','path','tags','enabled','count','missing')
     return {'ok':True,'domain':domain,'inbounds':inventory_all(config),
             'subscriptions':[dict({k:r.get(k) for k in keys},url='https://'+domain+r['path']) for r in records]}
+
+
+def client_config_from_link(link):
+    """Build a client-only Xray config from our sanitized subscription URI.
+    Deliberately never copy server inbound settings, private keys or other users.
+    """
+    parsed=urllib.parse.urlsplit(link)
+    q={key:values[0] for key,values in urllib.parse.parse_qs(parsed.query,keep_blank_values=True).items()}
+    proto=parsed.scheme
+    if proto=='vmess':
+        obj=json.loads(base64.b64decode(link[len('vmess://'):]))
+        host,port,uid=obj['add'],int(obj['port']),obj['id']
+        label=obj.get('ps','VMess')
+        net=obj.get('net','tcp')
+        q={'type':net,'security':obj.get('tls') or 'none','sni':obj.get('sni',''),
+           'alpn':obj.get('alpn',''),'fp':obj.get('fp',''),'host':obj.get('host',''),
+           'path':obj.get('path',''),'serviceName':obj.get('path',''),'mode':obj.get('type','gun')}
+        settings={'vnext':[{'address':host,'port':port,'users':[{'id':uid,'alterId':0,'security':'auto'}]}]}
+    elif proto in ('vless','trojan'):
+        host,port=parsed.hostname,parsed.port
+        uid=urllib.parse.unquote(parsed.username or '')
+        label=urllib.parse.unquote(parsed.fragment) or proto
+        if proto=='vless':
+            user={'id':uid,'encryption':q.get('encryption','none')}
+            if q.get('flow'): user['flow']=q['flow']
+            settings={'vnext':[{'address':host,'port':port,'users':[user]}]}
+        else:
+            settings={'servers':[{'address':host,'port':port,'password':uid}]}
+    else:
+        raise SubscriptionError('Неподдерживаемая ссылка в JSON-подписке.')
+    net=q.get('type','tcp')
+    sec=q.get('security','none')
+    if net not in NETWORKS or sec not in ('none','tls','reality') or not host or not port:
+        raise SubscriptionError('Некорректные параметры JSON-подписки.')
+    stream={'network':net,'security':sec}
+    if net=='ws':
+        stream['wsSettings']={'path':q.get('path') or '/'}
+        if q.get('host'):stream['wsSettings']['headers']={'Host':q['host']}
+    elif net=='grpc':
+        stream['grpcSettings']={'serviceName':q.get('serviceName',''),'multiMode':q.get('mode')=='multi'}
+        if q.get('authority'):stream['grpcSettings']['authority']=q['authority']
+    elif net in ('xhttp','httpupgrade'):
+        opts={'path':q.get('path') or '/'}
+        if q.get('host'):opts['host']=q['host']
+        if net=='xhttp':opts['mode']=q.get('mode') or 'auto'
+        stream[net+'Settings']=opts
+    if sec=='tls':
+        tls={'serverName':q.get('sni') or host}
+        if q.get('alpn'):tls['alpn']=q['alpn'].split(',')
+        if q.get('fp'):tls['fingerprint']=q['fp']
+        stream['tlsSettings']=tls
+    elif sec=='reality':
+        stream['realitySettings']={'serverName':q.get('sni',''),'password':q['pbk'],
+                                   'shortId':q.get('sid',''),'fingerprint':q.get('fp') or 'chrome'}
+    return {'remarks':label,'log':{'loglevel':'warning'},
+            'inbounds':[{'tag':'socks','listen':'127.0.0.1','port':10808,'protocol':'socks',
+                         'settings':{'auth':'noauth','udp':True}}],
+            'outbounds':[{'tag':'proxy','protocol':proto,'settings':settings,'streamSettings':stream}]}
+
+def json_feed(record):
+    links=base64.b64decode(record['feed'],validate=True).decode().splitlines()
+    return json.dumps([client_config_from_link(link) for link in links if link],
+                      ensure_ascii=False,separators=(',',':')).encode('utf-8')
