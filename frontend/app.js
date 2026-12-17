@@ -143,6 +143,7 @@ async function subscriptionPage(){
  if(record.expires)state.append(create('p','До '+record.expires+' UTC','small'));
  if(record.hwidLimit)state.append(create('p','HWID: '+(record.deviceCount||0)+' / '+record.hwidLimit,'small'));
  if(record.ipLimit)state.append(create('p','IP: '+(record.onlineIps??'—')+' / '+record.ipLimit,'small'));
+ if((record.trafficGb||record.ipLimit)&&record.statsAvailable!==true)state.append(create('p','🚨 Статистика пока недоступна: лимит трафика/IP не гарантирован.','small'));
  row.append(create('td',record.name),state,create('td',record.uuid),create('td',record.tags.join(', ')));
  actions.append(button('Правка',()=>edit(record)),button('Ссылки',()=>exports(record)),button('Сброс лимитов',async()=>{
  if(!confirm('Сбросить накопленный трафик, зарегистрированные HWID и блокировку IP? Дата окончания не изменится.'))return;
@@ -436,7 +437,7 @@ async function inbounds(){
  if(['vless','vmess','trojan'].includes(p)){
  const key='users' in original&&!('clients' in original)?'users':'clients';
  const records=clone(original[key]||[]);
- clientBox.append(create('p','Клиенты назначаются в разделе «Подписки». UUID и пароль создаются при создании подписки. Существующие клиенты сохраняются: '+records.length+'.','muted'));
+ clientBox.append(create('p','Клиенты назначаются в разделе «Подписки». UUID и пароль создаются при создании подписки. Для публичного VLESS/Trojan выберите TLS или REALITY. Существующие клиенты сохраняются: '+records.length+'.','muted'));
  readProtocol=()=>{const out={...original,[key]:clone(records)};
  if(p==='vless')out.decryption=original.decryption??'none';
  return out};
@@ -655,7 +656,14 @@ async function integrationsPage(){
  if(p.configured)ps.append(create('p','Версия: '+(p.version||'—')+' · регион: '+(p.region||'auto')));
  if(p.outbound){
  const input=create('textarea',undefined,'editor');input.value=JSON.stringify(p.outbound,null,2);input.readOnly=true;
- ps.append(create('p','Готовый SOCKS-outbound для установленного локального Psiphon. Добавьте его в outbounds полного config.json и явно назначьте маршрут. По умолчанию существующий трафик не перенаправляется.','muted'),input,button('Копировать outbound',()=>navigator.clipboard.writeText(input.value).catch(e=>flash(e.message,true))));
+ ps.append(create('p','Готовый SOCKS-outbound для установленного локального Psiphon. Добавьте его в outbounds полного config.json и явно назначьте маршрут. По умолчанию существующий трафик не перенаправляется.','muted'),input,button('Копировать outbound',()=>navigator.clipboard.writeText(input.value).catch(e=>flash(e.message,true))),button('Добавить outbound в Xray',async()=>{
+ if(!confirm('Добавить SOCKS-outbound Psiphon? Xray перезапустится; существующие правила маршрутизации не изменятся.'))return;
+ const result=await act(async()=>{const current=await request('xray'),cfg=JSON.parse(current.content);
+ if(cfg.outbounds===undefined||Array.isArray(cfg.outbounds)&&!cfg.outbounds.length)cfg.outbounds=[{tag:'direct',protocol:'freedom',settings:{}}];
+ if(!Array.isArray(cfg.outbounds)||cfg.outbounds.some(x=>x.tag===p.outbound.tag))throw Error('Тег psiphon уже существует или outbounds повреждён. Используйте полный JSON.');
+ cfg.outbounds.push(p.outbound);return request('xray/apply','POST',{content:JSON.stringify(cfg,null,2),revision:current.revision})});
+ if(result&&view.isConnected)flash('Outbound добавлен. Для использования назначьте маршрут в полном config.json.');
+ },'primary'));
  }
  const docs=create('a','Репозиторий Chara-Freedom/vps-psiphon');docs.href='https://github.com/Chara-Freedom/vps-psiphon';docs.target='_blank';docs.rel='noopener noreferrer';
  ps.append(docs,create('p','Автоматической установки Docker, TUN и стороннего скрипта пока нет. Панель не открывает SOCKS наружу.','muted'));
