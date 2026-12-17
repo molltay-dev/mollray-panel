@@ -151,8 +151,10 @@ def stats_command(*args):
     return data
 
 def sample_subscription_stats(config,records):
-    if not needs_stats(records) or (config.get('api') or {}).get('listen')!=STATS_SOCKET:
+    if not needs_stats(records):
         return False
+    if (config.get('api') or {}).get('listen')!=STATS_SOCKET:
+        raise ActionError('Приватный StatsService не настроен.')
     generation=run('systemctl','show','--property=InvocationID','--value','xray',timeout=5,check=True)['message'].strip()
     if not re.fullmatch(r'[0-9a-f]{32}',generation) or generation=='0'*32:
         raise ActionError('Нет активного процесса Xray для статистики.')
