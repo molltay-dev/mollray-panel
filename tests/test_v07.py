@@ -212,3 +212,91 @@ class ProvisionTests(unittest.TestCase):
         self.assertEqual(data['inbounds'][1]['result'],'Xray слушает TCP')
         self.assertIn('не найден',data['inbounds'][2]['result'])
         self.assertIn('Нестандартный порт',data['inbounds'][3]['result'])
+
+
+class SplitRoutingTests(unittest.TestCase):
+    def test_scoped_ordered_rules_and_normalization(self):
+        old=config()
+        rules=[
+            {'outboundTag':egress.SPLIT_BLOCK,'domain':['Example.COM','full:test.example','example.com'],'inboundTag':['a']},
+            {'outboundTag':'direct','ip':['192.0.2.3/24','2001:db8::1'],'port':'443, 8000-8100','network':'tcp'},
+        ]
+        new=egress.routing_apply(old,{'rules':rules,'domainStrategy':'IPOnDemand'})
+        self.assertEqual(new['routing']['rules'][0],old['routing']['rules'][0])
+        self.assertEqual(new['routing']['rules'][1]['domain'],['domain:example.com','full:test.example'])
+        self.assertEqual(new['routing']['rules'][2]['ip'],['192.0.2.0/24','2001:db8::1'])
+        self.assertEqual(new['routing']['rules'][2]['port'],'443,8000-8100')
+        self.assertEqual(new['outbounds'][:2],old['outbounds'])
+        self.assertEqual(new['outbounds'][-1],{'tag':egress.SPLIT_BLOCK,'protocol':'blackhole'})
+        self.assertEqual(new['inbounds'],old['inbounds'])
+        self.assertEqual(new['dns'],old['dns'])
+        info=egress.routing_read(new)
+        self.assertEqual(info['domainStrategy'],'IPOnDemand')
+        self.assertEqual(len(info['manual']),1)
+        self.assertEqual(info['default']['tag'],'direct')
+        self.assertEqual(egress.routing_apply(new,{'rules':info['rules'],'domainStrategy':'IPOnDemand'}),new)
+        cleared=egress.routing_apply(new,{'rules':[]})
+        self.assertEqual(cleared['routing']['rules'],old['routing']['rules'])
+        self.assertEqual(cleared['outbounds'],old['outbounds'])
+        self.assertNotIn('domainStrategy',old['routing'])
+
+    def test_priority_and_psiphon_target_without_whole_inbound(self):
+        old=config()
+        new=egress.routing_apply(old,{'rules':[{'outboundTag':egress.PSIPHON_TAG,'domain':['example.com'],'network':'tcp'}]},PS)
+        self.assertTrue(any(o['tag']==egress.PSIPHON_TAG for o in new['outbounds']))
+        self.assertFalse(egress.routing_read(new)['psiphonFallback'])
+        self.assertEqual(egress.read(new)['psiphonTags'],[])
+        new=egress.apply(new,{'servers':['1.1.1.1'],'replaceDns':True,'dnsTags':['a'],'psiphonTags':['b']},PS)
+        order=[r.get('ruleTag') for r in new['routing']['rules']]
+        self.assertEqual(order,[None,egress.PREFIX+'dns-rule',egress.SPLIT_PREFIX+'1',egress.PREFIX+'psiphon-rule',egress.PREFIX+'udp-rule'])
+        changed=egress.routing_apply(new,{'rules':[{'outboundTag':egress.SPLIT_DIRECT,'port':'443','inboundTag':['b']}]},PS)
+        self.assertEqual([r.get('ruleTag') for r in changed['routing']['rules']],order)
+        kept=egress.apply(new,{'servers':['1.1.1.1'],'dnsTags':['a'],'psiphonTags':[]},PS)
+        self.assertTrue(any(o['tag']==egress.PSIPHON_TAG for o in kept['outbounds']))
+        self.assertFalse(egress.routing_read(kept)['psiphonFallback'])
+
+    def test_reject_invalid_or_catchall_rules(self):
+        for row in [
+            {'outboundTag':'direct'},
+            {'outboundTag':'missing','port':'443'},
+            {'outboundTag':'direct','inboundTag':['missing']},
+            {'outboundTag':'direct','port':'70000'},
+            {'outboundTag':'direct','port':'443-80'},
+            {'outboundTag':'direct','domain':['https://example.com/']},
+            {'outboundTag':'direct','domain':['ext:file:category']},
+            {'outboundTag':'direct','ip':['not-an-ip']},
+            {'outboundTag':'direct','network':'quic'},
+            {'outboundTag':'direct','port':'443','webhook':{'url':'https://example.org/'}},
+            {'outboundTag':egress.PSIPHON_TAG,'port':'443'},
+        ]:
+            with self.subTest(row=row),self.assertRaises(ValueError):
+                egress.routing_apply(config(),{'rules':[row]})
+
+    def test_conflicts_manual_references_and_secret_free_read(self):
+        cfg=config()
+        cfg['outbounds'].append({'tag':'custom','protocol':'socks','settings':{'servers':[{'password':'PRIVATE'}]}})
+        self.assertNotIn('PRIVATE',json.dumps(egress.routing_read(cfg)))
+        cfg['outbounds'].append({'tag':egress.SPLIT_DIRECT,'protocol':'socks'})
+        with self.assertRaises(ValueError):egress.routing_apply(cfg,{'rules':[]})
+        cfg=config()
+        cfg['outbounds'].append({'tag':egress.SPLIT_BLOCK,'protocol':'blackhole'})
+        cfg['routing']['rules'].append({'outboundTag':egress.SPLIT_BLOCK,'port':'123'})
+        self.assertIn(egress.SPLIT_BLOCK,[o['tag'] for o in egress.routing_apply(cfg,{'rules':[]})['outbounds']])
+        cfg['routing']['script']='custom'
+        with self.assertRaises(ValueError):egress.routing_apply(cfg,{'rules':[]})
+
+    def test_agent_validate_and_save_use_same_revision(self):
+        agent=load('backend/agent.py','mollray_split_routing_test')
+        with tempfile.TemporaryDirectory() as tmp:
+            file=Path(tmp)/'config.json';raw=json.dumps(config()).encode();file.write_bytes(raw)
+            with patch.object(agent,'XRAY_CONFIG',file),patch.object(agent,'integration_status',return_value={'psiphon':PS}),patch.object(agent,'validate_xray',return_value={'ok':True}) as validate,patch.object(agent,'apply_xray',return_value={'ok':True}) as save:
+                info=agent.routing_action({'action':'routing_read'})
+                self.assertEqual(info['revision'],hashlib.sha256(raw).hexdigest())
+                body={'revision':info['revision'],'rules':[{'outboundTag':'direct','port':'443'}]}
+                with self.assertRaises(agent.ActionError):agent.routing_action(dict(body,action='routing_apply',revision='wrong'))
+                agent.routing_action(dict(body,action='routing_validate'))
+                save.assert_not_called()
+                self.assertEqual(file.read_bytes(),raw)
+                agent.routing_action(dict(body,action='routing_apply'))
+                self.assertEqual(validate.call_args.args[0],save.call_args.args[0])
+                self.assertEqual(save.call_args.args[1],info['revision'])

@@ -2,6 +2,7 @@
 import ipaddress
 import urllib.parse
 import copy
+import re
 
 PREFIX='mollray-egress-'
 DNS_TAG=PREFIX+'dns'
@@ -76,22 +77,197 @@ def apply(config,request,psiphon):
     old_rules=routing.get('rules',[])
     rules=[r for r in old_rules if r.get('ruleTag') not in RULES]
     # Do not silently break a custom rule referencing a managed outbound.
-    if any(r.get('outboundTag') in managed for r in rules):
+    if any(r.get('outboundTag') in managed and not (is_split(r) and r.get('outboundTag')==PSIPHON_TAG) for r in rules):
         raise ValueError('Пользовательские правила ссылаются на управляемый outbound.')
     out=[o for o in original if o.get('tag') not in managed]
     added=[]
     if dns_tags:
         out.append({'tag':DNS_TAG,'protocol':'dns','settings':{'rules':[{'action':'hijack','qType':'1,28'},{'action':'return','rCode':5}]}})
         added.append({'type':'field','ruleTag':PREFIX+'dns-rule','inboundTag':dns_tags,'port':'53','network':'tcp,udp','outboundTag':DNS_TAG})
-    if ps_tags:
+    split_ps=any(is_split(r) and r.get('outboundTag')==PSIPHON_TAG for r in rules)
+    if ps_tags or split_ps:
         if not psiphon.get('configured') or psiphon.get('state')!='active' or not psiphon.get('outbound'):
             raise ValueError('Сначала запустите Psiphon с приватным SOCKS.')
         proxy=copy.deepcopy(psiphon['outbound'])
         proxy['tag']=PSIPHON_TAG
-        out.extend([proxy,{'tag':BLOCK_TAG,'protocol':'blackhole'}])
+        out.append(proxy)
+    if ps_tags:
+        out.append({'tag':BLOCK_TAG,'protocol':'blackhole'})
         added.extend([{'type':'field','ruleTag':PREFIX+'psiphon-rule','inboundTag':ps_tags,'network':'tcp','outboundTag':PSIPHON_TAG},
                       {'type':'field','ruleTag':PREFIX+'udp-rule','inboundTag':ps_tags,'network':'udp','outboundTag':BLOCK_TAG}])
     # Existing custom rules stay first: explicit existing policy retains priority.
-    routing['rules']=rules+added
+    routing['rules']=ordered_rules(rules+added)
     cfg['outbounds']=out
+    return cfg
+
+
+# Reserved identifiers for the independent, ordered routing editor.
+SPLIT_PREFIX='mollray-split-rule-'
+SPLIT_DIRECT='mollray-split-direct'
+SPLIT_BLOCK='mollray-split-block'
+SPLIT_OUT={SPLIT_DIRECT:'freedom',SPLIT_BLOCK:'blackhole'}
+STRATEGIES=('AsIs','IPIfNonMatch','IPOnDemand')
+
+def is_split(rule):
+    return isinstance(rule.get('ruleTag'),str) and re.fullmatch(SPLIT_PREFIX+r'[1-9][0-9]*',rule['ruleTag']) is not None
+
+def ordered_rules(rules):
+    # Existing manual rules first, then the DNS interception, then the ordered
+    # split rules, then the optional broad Psiphon fallback. Preserve order
+    # inside each group even when the other editor saves its own changes.
+    def priority(rule):
+        tag=rule.get('ruleTag')
+        if tag==PREFIX+'dns-rule': return 1
+        if is_split(rule): return 2
+        if tag in (PREFIX+'psiphon-rule',PREFIX+'udp-rule'): return 3
+        return 0
+    return sorted(rules,key=priority)
+
+def routing_targets(config):
+    out=config.get('outbounds') or []
+    excluded=set(SPLIT_OUT)|{DNS_TAG,BLOCK_TAG}
+    names=[o.get('tag') for o in out]
+    return [{'tag':o['tag'],'protocol':o.get('protocol','?')} for o in out
+            if isinstance(o.get('tag'),str) and o['tag'] and o['tag'] not in excluded
+            and names.count(o['tag'])==1]
+
+def routing_read(config,psiphon=None):
+    routing=config.get('routing') or {}
+    rules=routing.get('rules') or []
+    out=config.get('outbounds') or []
+    managed=[copy.deepcopy(r) for r in rules if is_split(r)]
+    custom=[{'tag':r.get('ruleTag',''),'target':r.get('outboundTag') or r.get('balancerTag') or '—',
+             'conditions':[k for k in r if k not in ('type','ruleTag','outboundTag','balancerTag','webhook')]}
+            for r in rules if not is_split(r) and r.get('ruleTag') not in RULES]
+    # Do not expose outbound authentication settings or arbitrary manual rule values.
+    targets=routing_targets(config)
+    if not any(t['tag']==PSIPHON_TAG for t in targets) and psiphon_ready(psiphon):
+        targets.append({'tag':PSIPHON_TAG,'protocol':'socks'})
+    return {'inbounds':tags(config),'targets':targets,'rules':managed,
+            'manual':custom,'dnsRule':any(r.get('ruleTag')==PREFIX+'dns-rule' for r in rules),
+            'psiphonFallback':any(r.get('ruleTag')==PREFIX+'psiphon-rule' for r in rules),
+            'default':{'tag':out[0].get('tag','') if out else '', 'protocol':out[0].get('protocol','?') if out else 'freedom'},
+            'domainStrategy':next((x for x in STRATEGIES if x.lower()==str(routing.get('domainStrategy','')).lower()),'AsIs'),'script':bool(routing.get('script'))}
+
+def string_list(value,field,max_items=100):
+    if not isinstance(value,list) or len(value)>max_items:
+        raise ValueError(f'{field}: ожидается список (до {max_items} элементов).')
+    result=[]
+    for item in value:
+        if not isinstance(item,str) or not item or len(item)>512 or any(ord(c)<32 or ord(c)==127 for c in item):
+            raise ValueError(f'{field}: некорректное значение.')
+        if item not in result: result.append(item)
+    return result
+
+def domain_list(values):
+    result=[]
+    for value in string_list(values,'Домены'):
+        prefix,sep,body=value.partition(':')
+        if not sep: prefix,body='domain',value
+        if prefix in ('domain','full'):
+            try: body=body.rstrip('.').encode('idna').decode('ascii').lower()
+            except UnicodeError as error: raise ValueError('Некорректный домен.') from error
+            if len(body)>253 or not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',part) for part in body.split('.')):
+                raise ValueError('Некорректный домен: используйте имя без URL, порта или пути.')
+        elif prefix=='geosite':
+            if not re.fullmatch(r'[A-Za-z0-9_@!.-]{1,128}',body): raise ValueError('Некорректный geosite.')
+        elif prefix in ('keyword','regexp'):
+            if not body: raise ValueError('Пустой шаблон домена.')
+        else: raise ValueError('Допустимые домены: domain:, full:, keyword:, regexp:, geosite:.')
+        result.append(prefix+':'+body)
+    return list(dict.fromkeys(result))
+
+def ip_list(values):
+    result=[]
+    for value in string_list(values,'IP'):
+        if value.startswith('geoip:'):
+            if not re.fullmatch(r'geoip:!?[A-Za-z0-9_-]{1,64}',value): raise ValueError('Некорректный geoip.')
+            result.append(value.lower())
+        else:
+            try: result.append(str(ipaddress.ip_network(value,strict=False)) if '/' in value else str(ipaddress.ip_address(value)))
+            except ValueError as error: raise ValueError('IP: укажите адрес, CIDR или geoip:.') from error
+    return list(dict.fromkeys(result))
+
+def port_list(value):
+    if not isinstance(value,str) or len(value)>512: raise ValueError('Некорректные порты.')
+    if not value.strip(): return ''
+    result=[]
+    for part in value.split(','):
+        m=re.fullmatch(r'([0-9]{1,5})(?:-([0-9]{1,5}))?',part.strip())
+        if not m: raise ValueError('Порты: например 80,443,8000-8100.')
+        a=int(m[1]);b=int(m[2] or m[1])
+        if not 1<=a<=b<=65535: raise ValueError('Порт вне диапазона 1–65535.')
+        result.append(str(a) if a==b else f'{a}-{b}')
+    return ','.join(dict.fromkeys(result))
+
+def psiphon_ready(psiphon):
+    return bool(psiphon and psiphon.get('configured') and psiphon.get('state')=='active' and psiphon.get('outbound'))
+
+def routing_apply(config,request,psiphon=None):
+    cfg=copy.deepcopy(config)
+    routing=cfg.setdefault('routing',{})
+    if routing.get('script'): raise ValueError('Пользовательский routing script редактируется только через полный JSON.')
+    old_rules=routing.get('rules',[])
+    rows=request.get('rules')
+    if not isinstance(rows,list) or len(rows)>100: raise ValueError('Допустимо до 100 правил.')
+    out=cfg.get('outbounds') or []
+    if not out:
+        out=[{'protocol':'freedom','tag':'direct','settings':{}}]
+    if out[0].get('tag') in SPLIT_OUT: raise ValueError('Управляемый маршрут не может быть основным outbound.')
+    for item in out:
+        tag=item.get('tag')
+        if tag in SPLIT_OUT and item!={'tag':tag,'protocol':SPLIT_OUT[tag]}:
+            raise ValueError('Конфликт зарезервированного outbound: '+tag)
+    manual=[r for r in old_rules if not is_split(r)]
+    # Unknown fields on a reserved rule indicate a manual modification.
+    fields={'type','ruleTag','outboundTag','domain','ip','port','network','inboundTag'}
+    if any(is_split(r) and (set(r)-fields) for r in old_rules):
+        raise ValueError('Управляемое правило изменено через JSON; исправьте его там.')
+    allowed_in=tags(cfg)
+    allowed_out={o['tag'] for o in routing_targets(cfg)}|set(SPLIT_OUT)
+    if psiphon_ready(psiphon): allowed_out.add(PSIPHON_TAG)
+    added=[];used=set()
+    for i,row in enumerate(rows,1):
+        try:
+            if not isinstance(row,dict) or set(row)-fields: raise ValueError('Неизвестные поля.')
+            target=row.get('outboundTag')
+            if not isinstance(target,str) or target not in allowed_out: raise ValueError('Выберите существующий исходящий маршрут.')
+            rule={'type':'field','ruleTag':SPLIT_PREFIX+str(i),'outboundTag':target}
+            domains=domain_list(row.get('domain',[]))
+            ips=ip_list(row.get('ip',[]))
+            ports=port_list(row.get('port',''))
+            network=row.get('network','')
+            inbound=selection(row.get('inboundTag',[]),allowed_in)
+            if network not in ('','tcp','udp','tcp,udp'): raise ValueError('Сеть: TCP, UDP или обе.')
+            if not (domains or ips or ports or network or inbound): raise ValueError('Нужно хотя бы одно условие; маршрут по умолчанию не меняется.')
+            if target==PSIPHON_TAG:
+                if network not in ('','tcp'): raise ValueError('Psiphon поддерживает только TCP; задайте отдельное правило UDP.')
+                network='tcp'
+            if domains: rule['domain']=domains
+            if ips: rule['ip']=ips
+            if ports: rule['port']=ports
+            if network: rule['network']=network
+            if inbound: rule['inboundTag']=inbound
+            if len(rule)==3: raise ValueError('Нужно хотя бы одно условие; маршрут по умолчанию не меняется.')
+            added.append(rule);used.add(target)
+        except ValueError as error: raise ValueError(f'Правило {i}: {error}') from error
+    for rule in manual:
+        if rule.get('outboundTag') in SPLIT_OUT: used.add(rule['outboundTag'])
+    # Do not remove a reserved outbound that a manual balancer may use.
+    for balancer in routing.get('balancers',[]):
+        for tag in SPLIT_OUT:
+            if balancer.get('fallbackTag')==tag or any(tag.startswith(x) for x in balancer.get('selector',[]) if isinstance(x,str)):
+                if any(o.get('tag')==tag for o in out): used.add(tag)
+    cfg['outbounds']=[o for o in out if o.get('tag') not in SPLIT_OUT]
+    for tag,proto in SPLIT_OUT.items():
+        if tag in used: cfg['outbounds'].append({'tag':tag,'protocol':proto})
+    if PSIPHON_TAG in used and not any(o.get('tag')==PSIPHON_TAG for o in out):
+        if not psiphon_ready(psiphon): raise ValueError('Psiphon не запущен.')
+        proxy=copy.deepcopy(psiphon['outbound']);proxy['tag']=PSIPHON_TAG
+        cfg['outbounds'].append(proxy)
+    if 'domainStrategy' in request:
+        strategy=request['domainStrategy']
+        if strategy not in STRATEGIES: raise ValueError('Некорректная domainStrategy.')
+        routing['domainStrategy']=strategy
+    routing['rules']=ordered_rules(manual+added)
     return cfg

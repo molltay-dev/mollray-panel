@@ -206,3 +206,66 @@ class XrayCoreMatrixTests(unittest.TestCase):
                 path=self.root/'egress.json';path.write_text(json.dumps(new))
                 result=subprocess.run([XRAY,'run','-test','-config',str(path)],capture_output=True,text=True,timeout=15)
                 self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
+
+    def test_split_routing_real_core_selects_first_rule_and_scopes_inbound(self):
+        import egress
+        import http.server
+        import socket
+        import threading
+        import time
+
+        def free_port():
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1',0))
+                return sock.getsockname()[1]
+
+        class Target(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                payload=b'routing-test-ok'
+                self.send_response(200)
+                self.send_header('Content-Length',str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            def log_message(self,*args): pass
+
+        with http.server.HTTPServer(('127.0.0.1',0),Target) as httpd:
+            worker=threading.Thread(target=httpd.serve_forever,daemon=True)
+            worker.start()
+            a,b=free_port(),free_port()
+            while b==a: b=free_port()
+            cfg={'log':{'loglevel':'warning'},
+                 'inbounds':[{'tag':tag,'protocol':'socks','listen':'127.0.0.1','port':port} for tag,port in [('a',a),('b',b)]],
+                 'outbounds':[{'tag':'direct','protocol':'freedom','settings':{'finalRules':[{'action':'allow','ip':['127.0.0.1/32'],'port':httpd.server_port}]}}]}
+            request={'rules':[
+                {'outboundTag':egress.SPLIT_BLOCK,'inboundTag':['a'],'port':str(httpd.server_port),'ip':['127.0.0.1']},
+                {'outboundTag':'direct','port':str(httpd.server_port),'network':'tcp'},
+                {'outboundTag':egress.SPLIT_BLOCK,'domain':['example.com','full:example.org','keyword:sample','regexp:^example[.]net$']},
+            ]}
+            result=egress.routing_apply(cfg,request)
+            path=self.root/'split-route.json'
+            path.write_text(json.dumps(result))
+            checked=subprocess.run([XRAY,'run','-test','-config',str(path)],capture_output=True,text=True,timeout=15)
+            self.assertEqual(checked.returncode,0,checked.stdout+checked.stderr)
+            process=subprocess.Popen([XRAY,'run','-config',str(path)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            try:
+                for _ in range(40):
+                    if process.poll() is not None: self.fail('Xray exited')
+                    try:
+                        with socket.create_connection(('127.0.0.1',a),timeout=.2): pass
+                        with socket.create_connection(('127.0.0.1',b),timeout=.2): pass
+                        break
+                    except OSError: time.sleep(.1)
+                def probe(port):
+                    return subprocess.run(['curl','-fsS','--noproxy','','--max-time','4','--proxy',f'socks5h://127.0.0.1:{port}',f'http://127.0.0.1:{httpd.server_port}/'],capture_output=True,timeout=6)
+                blocked=probe(a)
+                allowed=probe(b)
+                self.assertNotEqual(blocked.returncode,0)
+                self.assertEqual(allowed.returncode,0,allowed.stderr.decode())
+                self.assertEqual(allowed.stdout,b'routing-test-ok')
+            finally:
+                process.terminate()
+                try: process.wait(timeout=5)
+                except subprocess.TimeoutExpired: process.kill();process.wait()
+                httpd.shutdown()
+                worker.join(timeout=2)

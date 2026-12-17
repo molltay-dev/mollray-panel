@@ -719,6 +719,25 @@ def egress_action(request):
         new=egress.apply(config,request,integration['psiphon'])
         return apply_xray(json.dumps(new,ensure_ascii=False,indent=2),request['revision'])
 
+def routing_action(request):
+    with LOCK:
+        raw=XRAY_CONFIG.read_bytes()
+        config=json.loads(raw)
+        revision=hashlib.sha256(raw).hexdigest()
+        action=request['action']
+        psiphon=integration_status()['psiphon']
+        if action=='routing_read':
+            return {'ok':True,**egress.routing_read(config,psiphon),'revision':revision}
+        if request.get('revision')!=revision:
+            raise ActionError('Конфигурация изменилась. Обновите страницу маршрутизации.')
+        new=egress.routing_apply(config,request,psiphon)
+        content=json.dumps(new,ensure_ascii=False,indent=2)
+        if action=='routing_validate':
+            return validate_xray(content)
+        if new==config:
+            return {'ok':True,'revision':revision,'message':'Правила не изменились; Xray не перезапускался.'}
+        return apply_xray(content,revision)
+
 def xray_health():
     """Read-only local service and socket diagnostics, not a tunnel test."""
     with LOCK:
@@ -754,6 +773,7 @@ def dispatch(request):
     if action == 'integrations': return integration_status()
     if action == 'integrations_start': return provision.start()
     if action in ('egress_read','egress_apply'): return egress_action(request)
+    if action in ('routing_read','routing_validate','routing_apply'): return routing_action(request)
     if action in ('subscriptions_list','subscription_save'): return subscription_action(request)
     if action == 'subscription_access': return subscription_access(request)
     if action == 'update_check': return updater.check()

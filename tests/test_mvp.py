@@ -287,6 +287,23 @@ class WebTests(unittest.TestCase):
             status,_,_=self.call('POST','/abc/xyz/api/service',payload,{**headers,'X-MollRay-CSRF':csrf})
         self.assertEqual(status,200)
         self.assertTrue(agent.called)
+    def test_split_routing_requires_auth_and_forwards_only_allowed_fields(self):
+        path='/abc/xyz/api/routing'
+        body={'revision':'test','rules':[{'outboundTag':'direct','port':'443'}],'domainStrategy':'AsIs','command':'id'}
+        payload=json.dumps(body)
+        self.assertEqual(self.call('GET',path)[0],401)
+        self.assertEqual(self.call('POST',path+'/apply',payload,{'Content-Type':'application/json'})[0],401)
+        cookie=self.login()
+        headers={'Cookie':cookie,'Content-Type':'application/json'}
+        self.assertEqual(self.call('POST',path+'/validate',payload,headers)[0],403)
+        _,_,session=self.call('GET','/abc/xyz/api/session',headers={'Cookie':cookie})
+        headers['X-MollRay-CSRF']=json.loads(session)['csrf']
+        with patch.object(self.module,'ask_agent',return_value={'ok':True}) as agent:
+            for endpoint,action in [('/validate','routing_validate'),('/apply','routing_apply')]:
+                self.assertEqual(self.call('POST',path+endpoint,payload,headers)[0],200)
+                agent.assert_called_with({'action':action,'revision':'test','rules':body['rules'],'domainStrategy':'AsIs'})
+            self.assertEqual(self.call('GET',path,headers=headers)[0],200)
+            agent.assert_called_with({'action':'routing_read'})
     def test_qr_requires_csrf_and_auth(self):
         payload=json.dumps({'value':'vless://example'}).encode()
         code,_,_=self.call('POST','/abc/xyz/api/qr',payload,{'Content-Type':'application/json'})
