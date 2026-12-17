@@ -56,8 +56,8 @@ def ask_agent(payload):
 
 def encrypted_subscription(request):
     record=next((r for r in subscriptions.load() if r['id']==request.get('id')),None)
-    if not record or not record.get('enabled',True) or not record.get('feed'):
-        raise ValueError('Подписка отсутствует или отключена.')
+    if not record:
+        raise ValueError('Подписка отсутствует.')
     if not SITE_DOMAIN or not SITE_DOMAIN.isascii() or any(c in SITE_DOMAIN for c in '/:@?#'):
         raise ValueError('Не настроен публичный домен.')
     url='https://'+SITE_DOMAIN+record['path']
@@ -165,8 +165,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.respond(503,b'Unavailable','text/plain; charset=utf-8')
         if not record: return self.respond(404,b'Not found','text/plain; charset=utf-8')
         title='base64:'+base64.b64encode(record['name'].encode()).decode()
-        headers={'profile-title':title,'profile-update-interval':'12','subscription-userinfo':'0'}
-        if urllib.parse.parse_qs(parsed.query).get('format')==['json']:
+        headers={'profile-title':title,'profile-update-interval':'12','subscription-userinfo':subscriptions.usage_header(record)}
+        json_format=urllib.parse.parse_qs(parsed.query).get('format')==['json']
+        reason=subscriptions.limit_reason(record)
+        if record.get('hwidLimit',0):
+            headers['subscription-always-hwid-enable']='true'
+            if not reason:
+                try:
+                    access=ask_agent({'action':'subscription_access','path':path,'hwid':self.headers.get('X-HWID',''),
+                                      'head':self.command=='HEAD'})
+                    if not access.get('ok'): raise AgentError('Device enrollment unavailable')
+                    reason=access.get('reason')
+                except AgentError:
+                    return self.respond(503,b'Unavailable','text/plain; charset=utf-8')
+            if reason=='Превышен лимит HWID':
+                headers['x-hwid-max-devices-reached']='true'
+        if reason:
+            body=subscriptions.warning_feed(reason,json_format)
+            kind='application/json; charset=utf-8' if json_format else 'text/plain; charset=utf-8'
+            return self.respond(200,body,kind,headers)
+        if json_format:
             try: body=subscriptions.json_feed(record)
             except (ValueError,TypeError,KeyError,UnicodeError):
                 return self.respond(503,b'JSON subscription unavailable','text/plain; charset=utf-8')
@@ -296,7 +314,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not action: return self.jsend(404, {'ok': False, 'error': 'Операция не найдена.'})
         payload = {'action': action}
         if action == 'subscription_save':
-            for key in ('operation','id','name','path','tags','enabled'):
+            for key in ('operation','id','name','path','tags','enabled','trafficGb','expires','hwidLimit','ipLimit'):
                 if key in request: payload[key]=request[key]
         if action == 'update_start': payload['sha']=request.get('sha')
         if action == 'reality_public': payload['privateKey'] = request.get('privateKey')
