@@ -774,6 +774,9 @@ def dispatch(request):
     if action == 'integrations_start': return provision.start()
     if action in ('egress_read','egress_apply'): return egress_action(request)
     if action in ('routing_read','routing_validate','routing_apply'): return routing_action(request)
+    if action == 'profiles_list': return {'ok':True,'profiles':subscriptions.list_profiles()}
+    if action == 'profiles_save':
+        with LOCK: return subscriptions.save_profile(request,subscriptions.load())
     if action in ('subscriptions_list','subscription_save'): return subscription_action(request)
     if action == 'subscription_access': return subscription_access(request)
     if action == 'update_check': return updater.check()
