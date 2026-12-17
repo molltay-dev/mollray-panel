@@ -229,6 +229,39 @@ class SubscriptionTests(unittest.TestCase):
         self.assertEqual(records[0]['usageDown'],34)
         self.assertEqual(records[0]['onlineIps'],2)
         self.assertEqual(subs.limit_reason(records[0]),'Превышен лимит IP')
+    def test_client_profiles_assign_per_config_and_ordinary_subset(self):
+        cfg=config()
+        records=create_record(cfg)
+        record=records[0]
+        record.update(subs.route_assignment({'routeProfile':'ru','routeOverrides':{'ws':'ch'}},record,record['tags']))
+        projected=subs.project(cfg,records,DOMAIN,lambda private:PUB)[0]
+        profiles=json.loads(subs.json_feed(projected))
+        by_tag={p['remarks']:p for p in profiles}
+        self.assertIn('domain:ru',by_tag['raw']['routing']['rules'][0]['domain'])
+        self.assertIn('domain:ch',by_tag['ws']['routing']['rules'][0]['domain'])
+        self.assertEqual(by_tag['ws']['routing']['rules'][-1]['outboundTag'],'proxy')
+        self.assertNotIn(KEY,json.dumps(profiles))
+        with self.assertRaises(subs.SubscriptionError):subs.ordinary_routing(projected)
+        selected=subs.select_feed_node(projected,'ws')
+        self.assertEqual(len(json.loads(subs.json_feed(selected))),1)
+        link=subs.ordinary_routing(selected,'incy')
+        self.assertTrue(link.startswith('incy://routing/onadd/'))
+        routing=json.loads(base64.b64decode(link[len('incy://routing/onadd/'):]))
+        self.assertIn('domain:ch',routing['DirectSites'])
+        with self.assertRaises(subs.SubscriptionError):subs.select_feed_node(projected,'missing')
+    def test_personal_profile_redirect_and_delete_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(subs,'STATE',Path(tmp)/'feeds.json'),patch.object(subs.grp,'getgrnam',return_value=__import__('types').SimpleNamespace(gr_gid=123)),patch.object(subs.os,'chown'):
+                response=subs.save_profile({'operation':'create','name':'Test','default':'Block','rules':[{'action':'Redirect','domains':['example.org'],'ips':[],'target':'example.net:443'}]},[])
+                profile=response['profiles'][-1]
+                client={'inbounds':[{}],'outbounds':[{'tag':'proxy','protocol':'vless'}]}
+                subs.apply_client_profile(client,profile)
+                self.assertEqual(client['outbounds'][-1]['settings']['redirect'],'example.net:443')
+                self.assertEqual(client['routing']['rules'][-1]['outboundTag'],'block')
+                with self.assertRaises(subs.SubscriptionError):subs.ordinary_routing({'routeProfile':profile['id']})
+                with self.assertRaises(subs.SubscriptionError):subs.save_profile({'operation':'delete','id':profile['id']},[{'routeProfile':profile['id']}])
+                subs.save_profile({'operation':'delete','id':profile['id']},[])
+                self.assertNotIn(profile['id'],subs.profile_map())
     def test_atomic_publish_restricted_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
             state=Path(tmp)/'data'/'feeds.json'
@@ -324,6 +357,22 @@ class PublicWebTests(unittest.TestCase):
             opener.assert_not_called()
         self.assertTrue(result['link'].startswith('happ://crypt4/'))
         self.assertEqual(len(base64.b64decode(result['link'].split('crypt4/',1)[1])),512)
+    def test_public_route_header_and_per_node_export(self):
+        self.record.update(routeProfile='ru',routeOverrides={'raw':'ch'})
+        subs.STATE.write_text(json.dumps([self.record]))
+        headers={'X-MollRay-Public':'1','User-Agent':'INCY'}
+        code,response,body=self.call('GET',self.record['path']+'?node=raw',headers=headers)
+        self.assertEqual(code,200)
+        self.assertTrue(response['routing'].startswith('incy://routing/onadd/'))
+        profile=json.loads(base64.b64decode(response['routing'][len('incy://routing/onadd/'):]))
+        self.assertIn('domain:ch',profile['DirectSites'])
+        code,response,body=self.call('GET',self.record['path']+'?format=json',headers=headers)
+        self.assertEqual(code,200)
+        self.assertIn('domain:ch',json.loads(body)[0]['routing']['rules'][0]['domain'])
+        self.assertEqual(self.call('GET',self.record['path']+'?node=missing',headers=headers)[0],404)
+        from incy_link_encoder import decrypt_link
+        result=self.module.encrypted_subscription({'id':self.record['id'],'provider':'incy','node':'raw'})
+        self.assertEqual(decrypt_link(result['link']).url,'https://'+DOMAIN+self.record['path']+'?node=raw')
     def test_incy_real_official_encoder(self):
         from incy_link_encoder import decrypt_link
         result=self.module.encrypted_subscription({'id':self.record['id'],'provider':'incy'})
