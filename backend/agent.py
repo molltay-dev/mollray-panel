@@ -636,6 +636,8 @@ def reality_generate():
     keys = reality_keys({})
     return {**keys, 'target': scan['selected']['target'], 'serverName': scan['selected']['serverName']}
 
+PSIPHON_ENV = pathlib.Path('/etc/default/vps-psiphon')
+
 def integration_status():
     """Read-only detection of existing installations; no external installer execution."""
     result={'ok':True,'telemtWeb':{'configured':False,'listeners':[],'vhosts':[]},
@@ -676,7 +678,7 @@ def integration_status():
                     entry['vhosts'].append({'host':host,'path':path,'links':links})
         except (ValueError,OSError,TypeError,AttributeError):
             result['telemtWeb']['error']='Не удалось прочитать WEB-конфигурацию Telemt.'
-    p=pathlib.Path('/etc/default/vps-psiphon')
+    p=PSIPHON_ENV
     if p.is_file():
         entry=result['psiphon']
         entry['configured']=True
