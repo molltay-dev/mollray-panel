@@ -82,12 +82,17 @@ def set_status(component,state,message):
     data[component]={'state':state,'message':message,'updated':int(time.time())}
     atomic(STATUS,json.dumps(data,ensure_ascii=False).encode())
 
+REPORT_PROGRESS=False
+
+def phase(component,message):
+    if REPORT_PROGRESS: set_status(component,'running',message)
+
 def job_status():
     data=read_status()
     running=active(JOB)
     if not running:
         for item in data.values():
-            if item.get('state')=='running':
+            if item.get('state') in ('running','queued'):
                 item.update(state='interrupted',message='Задача прервана; повторите установку.')
     return {'active':running,'components':data}
 
@@ -253,18 +258,20 @@ def web_probe(domain,path,port,secret,tls=False):
     finally:
         conn.close()
 
-def wait_web(port,domain,path,secret):
+def wait_web(port,domain,path,secret,tls=False):
     error='listener недоступен'
     for _ in range(25):
         try:
-            web_probe(domain,path,port,secret)
+            if tls: web_probe(domain,path,port,secret,tls=True)
+            else: web_probe(domain,path,port,secret)
             return
         except (OSError,ValueError,TypeError,http.client.HTTPException) as exc:
             error=str(exc) if isinstance(exc,ProvisionError) else type(exc).__name__
         time.sleep(1)
-    raise ProvisionError('WEB: '+error+'. См. journalctl -u mollray-web.')
+    raise ProvisionError('WEB '+('Nginx/HTTPS' if tls else 'backend')+': '+error+'. См. журнал установки.')
 
 def install_web():
+    phase('web','Проверка DNS и адреса VPS.')
     domain,_=subscriptions.site_settings()
     address=public_ipv4(domain)
     if WEB_CONFIG.exists():
@@ -282,10 +289,12 @@ def install_web():
     new_nginx=web_route(old_nginx,path,port)
     config=make_web_config(domain,address,port,path,secret).encode()
     if WEB_CONFIG.exists() and WEB_CONFIG.read_bytes()==config and WEB_BINARY.exists() and old_nginx==new_nginx and active('mollray-web'):
+        phase('web','Проверка уже установленного WEB.')
         wait_web(port,domain,path,secret)
-        web_probe(domain,path,port,secret,tls=True)
+        wait_web(port,domain,path,secret,tls=True)
         return 'WEB: backend и HTTPS recovery проверены; ключ сохранён.'
     # Separate instance avoids altering native Telemt users, ports and service.
+    phase('web','Проверка и загрузка бинарника Telemt.')
     with tempfile.TemporaryDirectory() as tmp:
         if not WEB_BINARY.exists(): fetch_web_binary(Path(tmp))
     old_config=WEB_CONFIG.read_bytes() if WEB_CONFIG.exists() else None
@@ -317,16 +326,21 @@ WantedBy=multi-user.target
 """
         atomic(WEB_UNIT,unit.encode(),0o644)
         command('systemctl','daemon-reload')
+        phase('web','Запуск службы Telemt и проверка backend.')
         command('systemctl','restart','mollray-web')
         wait_web(port,domain,path,secret)
+        phase('web','Проверка конфигурации Nginx и HTTPS.')
         deploy.replace_file(deploy.NGINX,new_nginx)
         command('nginx','-t')
         command('systemctl','reload','nginx')
-        web_probe(domain,path,port,secret,tls=True)
+        # nginx reload is asynchronous; wait for new workers to accept the route.
+        wait_web(port,domain,path,secret,tls=True)
         command('systemctl','enable','mollray-web')
     except Exception:
         # Save service diagnostics before removing an unsuccessful unit.
-        subprocess.run(['journalctl','-u','mollray-web','-n','40','--no-pager'],check=False,timeout=10)
+        try: subprocess.run(['journalctl','-u','mollray-web','-n','40','--no-pager'],check=False,timeout=10)
+        except (OSError,subprocess.SubprocessError): pass
+        subprocess.run(['systemctl','stop','mollray-web'],check=False)
         deploy.replace_file(deploy.NGINX,old_nginx)
         subprocess.run(['nginx','-t'],check=False)
         subprocess.run(['systemctl','reload','nginx'],check=False)
@@ -380,6 +394,7 @@ def download_psiphon_installer(tmp):
     return script
 
 def install_psiphon():
+    phase('psiphon','Проверка текущей установки и SOCKS.')
     existing=PSIPHON_ENV.exists()
     if existing:
         address,port=psiphon_endpoint()
@@ -388,6 +403,7 @@ def install_psiphon():
                 psiphon_probe(address,port)
                 return 'Psiphon уже работает: HTTPS через SOCKS проверен.'
             except ProvisionError: pass
+    phase('psiphon','Проверка TUN и Docker.')
     if not Path('/dev/net/tun').exists():
         subprocess.run(['modprobe','tun'],check=False,timeout=10)
     if not Path('/dev/net/tun').is_char_device(): raise ProvisionError('На VPS недоступен /dev/net/tun.')
@@ -405,6 +421,7 @@ def install_psiphon():
             return 'Psiphon запущен, HTTPS через SOCKS проверен.'
         except (OSError,ValueError,subprocess.SubprocessError): pass
     with tempfile.TemporaryDirectory() as tmp:
+        phase('psiphon','Установка или восстановление Psiphon.')
         script=download_psiphon_installer(Path(tmp))
         args=['--update'] if existing else ['--bind-loopback','--no-http','--bulk-test-mb','0']
         if not existing:
@@ -428,11 +445,16 @@ def managed_web_status():
 def main():
     with open('/run/lock/mollray-update.lock','a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
-        install_components()
+        global REPORT_PROGRESS
+        REPORT_PROGRESS=True
+        try: install_components()
+        finally: REPORT_PROGRESS=False
 
 def install_components():
     ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
     os.chmod(ROOT,0o700)
+    for name in ('web','psiphon'):
+        set_status(name,'queued','Ожидает проверки.')
     for name,fn in [('web',install_web),('psiphon',install_psiphon)]:
         set_status(name,'running','Установка и проверка компонента.')
         try: set_status(name,'success',fn())

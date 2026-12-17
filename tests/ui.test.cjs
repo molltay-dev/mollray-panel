@@ -20,7 +20,8 @@ async function waitFor(fn){
 async function setup(input=config, responses={}, startPage='Подключения'){
  const dom=new JSDOM(html,{url:'https://panel.example.com:52791/a/b/',runScripts:'outside-only'});
  const w=dom.window, d=w.document, calls=[];
- w.confirm=()=>true;
+ w.confirm=()=>{throw Error('Native confirm must not be used')};
+ let snapshot=JSON.parse(JSON.stringify(input)),revision='initial';
  w.HTMLElement.prototype.scrollIntoView=function(){};
  w.TextEncoder=TextEncoder;
  w.fetch=async (url,options)=>{
@@ -28,7 +29,8 @@ async function setup(input=config, responses={}, startPage='Подключени
    let data={ok:true};
    if(url==='api/session')data.csrf='test';
    if(url==='api/status')Object.assign(data,{services:{xray:'active'},site_exists:true,xray_config_exists:true});
-   if(url==='api/xray')data.content=JSON.stringify(input);
+   if(url==='api/xray'){data.content=JSON.stringify(snapshot);data.revision=revision}
+   if(url==='api/xray/apply'&&!responses[url]){snapshot=JSON.parse(JSON.parse(options.body).content);revision='updated';data.revision=revision}
    if(responses[url])data=typeof responses[url]==='function'?responses[url](options):responses[url];
    return {ok:true,status:200,json:async()=>data};
  };
@@ -69,8 +71,7 @@ test('inbound forms render only relevant options and retain untouched fields',as
  change(field('Протокол'),'vless');
  assert.equal(field('UUID'),undefined);
  assert.match(d.querySelector('#view').textContent,/Клиенты назначаются в разделе/);
- button('Сохранить в черновик').click();
- button('Применить').click();
+ button('Сохранить').click();
  const call=await waitFor(()=>calls.find(c=>c.url==='api/xray/apply'));
  const saved=JSON.parse(JSON.parse(call.options.body).content);
  assert.deepEqual(saved.outbounds,config.outbounds);
@@ -95,11 +96,12 @@ test('connection URI is generated from current inbound including WS host',async(
  }finally{dom.window.close()}
 });
 
-test('empty outbounds receive a visible direct-route draft',async()=>{
+test('empty outbounds receive a direct route on the next explicit save',async()=>{
  const {dom,d,button,calls}=await setup({...config,outbounds:[]});
  try{
  assert.match(d.querySelector('#view').textContent,/отсутствовал исходящий маршрут/);
- button('Применить').click();
+ assert.equal(button('Применить'),undefined);
+ button('Правка').click();button('Сохранить').click();
  const call=await waitFor(()=>calls.find(c=>c.url==='api/xray/apply'));
  const saved=JSON.parse(JSON.parse(call.options.body).content);
  assert.deepEqual(saved.outbounds,[{protocol:'freedom',tag:'direct',settings:{}}]);
@@ -121,12 +123,12 @@ test('security choices follow transport; no silent downgrade, Vision disabled on
  assert.equal(field('Private key'),undefined);
  assert.ok(field('Cwnd multiplier'));
  assert.equal(field('Seed'),undefined);
- button('Сохранить в черновик').click();
+ button('Сохранить').click();
  assert.match(d.querySelector('#alert').textContent,/совместимый режим/);
  change(field('Режим'),'tls');
  assert.equal(field('Flow'),undefined);
  assert.ok(field('Сертификат'));
- button('Сохранить в черновик').click();
+ button('Сохранить').click();
  assert.match(d.querySelector('#alert').textContent,/Vision Flow/);
  change(field('Тип'),'xhttp');
  assert.ok(Array.from(field('Режим').options).some(o=>o.value==='reality'));
@@ -245,14 +247,15 @@ test('per-inbound JSON editor preserves other inbounds, outbounds and routing',a
  assert.equal(candidate.inbounds[0].port,10443);
  assert.deepEqual(candidate.inbounds[1],input.inbounds[1]);
  await waitFor(()=>d.querySelector('#alert').textContent==='Готово');
- button('Сохранить JSON в черновик').click();button('Применить').click();
+ button('Сохранить JSON').click();
  const saved=await waitFor(()=>calls.find(c=>c.url==='api/xray/apply'));
  const applied=JSON.parse(JSON.parse(saved.options.body).content);
  assert.deepEqual(applied.inbounds[0],obj);
  assert.deepEqual(applied.inbounds[1],input.inbounds[1]);
  assert.deepEqual(applied.outbounds,input.outbounds);
  assert.deepEqual(applied.routing,input.routing);
- await waitFor(()=>d.querySelector('#alert').textContent==='Готово');
+ await waitFor(()=>d.querySelector('.inbound-form').hidden);
+ assert.equal(d.querySelector('#alert').textContent,'Готово');
  }finally{dom.window.close()}
 });
 test('subscription picker shows all rows, selects every compatible row across search and clears selection',async()=>{
@@ -303,7 +306,7 @@ test('new VLESS/Trojan inbound has no manually generated client',async()=>{
  change(field('Протокол'),'trojan');
  assert.equal(button('+ Клиент'),undefined);
  assert.equal(field('Пароль'),undefined);
- button('Сохранить в черновик').click();button('Применить').click();
+ button('Сохранить').click();
  const call=await waitFor(()=>calls.find(c=>c.url==='api/xray/apply'));
  const applied=JSON.parse(JSON.parse(call.options.body).content);
  assert.deepEqual(applied.inbounds.at(-1).settings.clients,[]);
@@ -336,12 +339,12 @@ test('DNS/Psiphon tab applies independently selected inbound tags',async()=>{
  const data={ok:true,revision:'abc',servers:['1.1.1.1'],dnsTags:['test'],psiphonTags:[],inbounds:['test','other'],psiphon:{configured:true,state:'active',outbound:{settings:{servers:[{address:'127.0.0.1',port:1080}]}}},provision:{active:false,components:{}}};
  const {dom,d,button,field,change,calls}=await setup(config,{'api/egress':data},'DNS / Psiphon');
  try{
- await waitFor(()=>button('Применить DNS / Psiphon'));
+ await waitFor(()=>button('Сохранить DNS / Psiphon'));
  const editor=d.querySelector('[aria-label="DNS серверы"]');editor.value='https://dns.google/dns-query';
  change(field('Изменить глобальный DNS'),'true');
  const groups=d.querySelectorAll('fieldset');
  groups[1].querySelectorAll('input')[1].checked=true;
- button('Применить DNS / Psiphon').click();
+ button('Сохранить DNS / Psiphon').click();
  const call=await waitFor(()=>calls.find(c=>c.url==='api/egress/apply'));
  assert.deepEqual(JSON.parse(call.options.body),{revision:'abc',servers:['https://dns.google/dns-query'],replaceDns:true,dnsTags:['test'],psiphonTags:['other']});
  await waitFor(()=>d.querySelector('#alert').textContent==='Готово');
@@ -357,5 +360,36 @@ test('WEB tab shows real provisioning failure and offers retry',async()=>{
  const call=await waitFor(()=>calls.find(c=>c.url==='api/integrations/start'));
  assert.deepEqual(JSON.parse(call.options.body),{});
  await waitFor(()=>d.querySelector('#alert').textContent==='Готово');
+ }finally{dom.window.close()}
+});
+
+
+test('editor replaces list, one save applies and client count is compact',async()=>{
+ const {dom,d,button,field,calls}=await setup();
+ try{
+ assert.equal(d.querySelectorAll('.connection-table tbody tr').length,1);
+ assert.equal(d.querySelector('.client-count').textContent,'1');
+ assert.equal(d.querySelector('.connection-table details'),null);
+ assert.equal(button('Применить'),undefined);
+ button('Правка').click();
+ assert.equal(d.querySelector('.connection-table').closest('.box').hidden,true);
+ assert.equal(d.querySelector('.inbound-form').hidden,false);
+ field('Порт').value='10443';
+ button('Сохранить').click();
+ await waitFor(()=>d.querySelector('.inbound-form').hidden);
+ assert.equal(calls.filter(c=>c.url==='api/xray/apply').length,1);
+ assert.match(d.querySelector('.connection-table').textContent,/10443/);
+ }finally{dom.window.close()}
+});
+test('failed save keeps editor visible and previous table intact',async()=>{
+ const {dom,d,button,field,calls}=await setup(config,{'api/xray/apply':{ok:false,error:'Конфигурация отклонена'}});
+ try{
+ button('Правка').click();field('Порт').value='10443';button('Сохранить').click();
+ await waitFor(()=>d.querySelector('#alert').textContent.includes('отклонена'));
+ assert.equal(d.querySelector('.inbound-form').hidden,false);
+ assert.equal(field('Порт').value,'10443');
+ assert.equal(calls.filter(c=>c.url==='api/xray/apply').length,1);
+ button('Отмена').click();
+ assert.match(d.querySelector('.connection-table').textContent,/8443/);
  }finally{dom.window.close()}
 });

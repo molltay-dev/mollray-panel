@@ -249,7 +249,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 try: return self.jsend(200,metrics.sample())
                 except (OSError,ValueError,KeyError) as error: return self.jsend(503,{'ok':False,'error':'Не удалось прочитать метрики Linux.'})
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-            params = {'egress': {'action':'egress_read'}, 'integrations': {'action':'integrations'}, 'subscriptions': {'action':'subscriptions_list'}, 'update/check': {'action':'update_check'}, 'update/status': {'action':'update_status'}, 'certificates': {'action': 'certificates'}, 'telemt': {'action': 'telemt_read'}, 'status': {'action': 'status'}, 'xray': {'action': 'xray_read'}, 'site': {'action': 'site_read'}, 'logs': {'action': 'logs', 'name': query.get('service', ['xray'])[0]}}
+            params = {'xray/health': {'action':'xray_health'}, 'egress': {'action':'egress_read'}, 'integrations': {'action':'integrations'}, 'subscriptions': {'action':'subscriptions_list'}, 'update/check': {'action':'update_check'}, 'update/status': {'action':'update_status'}, 'certificates': {'action': 'certificates'}, 'telemt': {'action': 'telemt_read'}, 'status': {'action': 'status'}, 'xray': {'action': 'xray_read'}, 'site': {'action': 'site_read'}, 'logs': {'action': 'logs', 'name': query.get('service', ['xray'])[0]}}
             if route not in params: return self.jsend(404, {'ok': False, 'error': 'Адрес не найден.'})
             try: result = ask_agent(params[route])
             except AgentError as error: return self.jsend(503, {'ok': False, 'error': str(error)})

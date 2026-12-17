@@ -53,3 +53,30 @@ body.login-page{display:flex;flex-direction:column;min-height:100vh;min-height:1
 .login-footer{margin:14px 0 0;text-align:center;font-size:12px}
 @media(max-width:760px){.login-header{padding:12px 16px;min-height:58px}.login-header-caption{font-size:12px}.login-main{padding:24px 12px}.login-card-heading{padding:16px 18px}.login-form{padding:18px}.login-error.alert{margin:16px 18px 0}}
 @media(max-height:460px){.login-main{justify-content:flex-start;padding-top:16px;padding-bottom:16px}}
+
+/* v0.7.3: compact connections and single-screen editor. */
+.connection-name strong{display:inline-block;vertical-align:middle;overflow-wrap:anywhere}
+.client-count{display:inline-block;font-size:11px;line-height:1.4;padding:1px 5px;margin-left:6px;border:1px solid #ccc;border-radius:10px;background:#eee;color:#555;vertical-align:middle}
+.connection-actions{white-space:normal}
+.inbound-toolbar{justify-content:flex-start}
+.inbound-form{max-width:1050px;margin:0 auto}
+.inbound-form>.toolbar{position:sticky;bottom:0;background:#fff;border-top:1px solid var(--line);padding:10px 0;margin-top:12px;z-index:2;justify-content:flex-end}
+.inbound-form>.toolbar .primary{min-width:120px}
+.provision-status{margin:8px 0}
+#alert{position:sticky;top:8px;z-index:5;overflow-wrap:anywhere;max-height:30vh;overflow:auto;padding:8px 10px;font-size:13px;border-radius:3px}
+@media(max-width:760px){
+ aside nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px;overflow:visible}
+ aside nav button{white-space:normal;min-height:36px;text-align:left;overflow-wrap:anywhere}
+ .connection-table{display:block;min-width:0;width:100%;margin:12px 0}
+ .connection-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+ .connection-table tbody{display:grid;gap:10px}
+ .connection-table tbody tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));border:1px solid #ccc;background:#fff}
+ .connection-table td{display:block;min-width:0;border:0;border-bottom:1px solid #eee;padding:7px 9px}
+ .connection-table td[data-label]::before{content:attr(data-label);display:block;font-size:11px;color:#666;margin-bottom:2px}
+ .connection-table td.connection-name,.connection-table td.connection-actions{grid-column:1/-1;max-width:none}
+ .connection-table td.connection-name{background:#f2f2f2;font-size:15px}
+ .connection-table td.connection-actions{display:flex;flex-wrap:wrap;gap:4px;border:0}
+ .connection-actions button{min-height:36px;flex:1 1 auto}
+ .inbound-form .field input,.inbound-form .field select{font-size:16px;min-height:42px}
+ .inbound-toolbar button{min-height:40px}
+}
