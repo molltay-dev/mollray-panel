@@ -20,7 +20,6 @@ STATE = Path('/var/lib/mollray-subscriptions/feeds.json')
 ENV = Path('/etc/mollray/panel.env')
 WEB = Path('/var/www/mollray')
 MAX_RECORDS = 100
-MAX_INBOUNDS = 30
 NETWORK_ALIASES = {'raw':'tcp','mkcp':'kcp','websocket':'ws','splithttp':'xhttp'}
 NETWORKS = {'tcp','ws','grpc','xhttp','httpupgrade','kcp'}
 PROTOCOLS = {'vless','vmess','trojan'}
@@ -98,44 +97,65 @@ def client_key(inbound):
     settings=inbound.get('settings') or {}
     return 'users' if 'users' in settings and 'clients' not in settings else 'clients'
 
-def eligible(inbound):
+def eligibility_reason(inbound):
     if not isinstance(inbound,dict):
-        return False
+        return 'Некорректный inbound'
     proto=inbound.get('protocol')
     stream=inbound.get('streamSettings') or {}
     sec=stream.get('security') or 'none'
     settings=inbound.get('settings') or {}
     port=inbound.get('port')
-    if not inbound.get('tag') or proto not in PROTOCOLS or network(inbound) not in NETWORKS or type(port) is not int or not 1<=port<=65535:
-        return False
-    if inbound.get('listen') in ('127.0.0.1','::1','localhost') or sec not in ('none','tls','reality'):
-        return False
+    if not inbound.get('tag'):
+        return 'Нет уникального тега'
+    if proto not in PROTOCOLS:
+        return 'Протокол пока не поддерживается подписками'
+    if network(inbound) not in NETWORKS:
+        return 'Транспорт не поддерживается экспортом'
+    if type(port) is not int or not 1<=port<=65535:
+        return 'Нужен один числовой порт'
+    if inbound.get('listen') in ('127.0.0.1','::1','localhost'):
+        return 'Только локальный адрес'
+    if sec not in ('none','tls','reality'):
+        return 'Неподдерживаемый режим защиты'
     if proto in ('vless','trojan') and sec=='none':
-        # Xray 26.11.9 rejects plaintext VLESS/Trojan outbounds to public domains.
-        return False
-    if proto=='vmess' and sec=='reality':
-        return False
+        return 'Xray 26.11.9 требует защиту для публичного VLESS/Trojan'
+    if sec=='reality' and (proto=='vmess' or network(inbound) not in ('tcp','grpc','xhttp')):
+        return 'Несовместимый REALITY'
     if proto=='vless':
         if settings.get('decryption','none') not in ('none',''):
-            return False
+            return 'Расширенное VLESS encryption не поддерживается экспортом'
         if settings.get('flow') not in (None,'','xtls-rprx-vision'):
-            return False
+            return 'Неподдерживаемый Flow'
         if settings.get('flow') and not (network(inbound)=='tcp' and sec in ('tls','reality')):
-            return False
+            return 'Несовместимый Vision Flow'
     if stream.get('finalmask'):
-        # The generic URI format cannot represent arbitrary custom masks.
-        return False
-    return isinstance(settings.get(client_key(inbound),[]),list)
+        return 'Нестандартный finalmask не поддерживается экспортом'
+    if not isinstance(settings.get(client_key(inbound),[]),list):
+        return 'Некорректный список клиентов'
+    return None
 
-def inventory(config):
-    inbounds=config.get('inbounds') or []
+def eligible(inbound):
+    return eligibility_reason(inbound) is None
+
+def inventory_all(config):
+    inbounds=[i for i in config.get('inbounds') or [] if isinstance(i,dict)]
     counts={}
     for i in inbounds:
         tag=i.get('tag')
         counts[tag]=counts.get(tag,0)+1
-    return [dict(tag=i['tag'],protocol=i['protocol'],port=i['port'],network=network(i),
-                 security=(i.get('streamSettings') or {}).get('security','none'))
-            for i in inbounds if eligible(i) and counts[i.get('tag')]==1]
+    result=[]
+    for i in inbounds:
+        reason=eligibility_reason(i)
+        if i.get('tag') and counts[i.get('tag')]>1:
+            reason='Повторяющийся тег'
+        result.append(dict(tag=i.get('tag') or '',protocol=i.get('protocol','?'),port=i.get('port','?'),
+                           network=network(i),security=(i.get('streamSettings') or {}).get('security') or 'none',
+                           eligible=reason is None,reason=reason))
+    return result
+
+def inventory(config):
+    return [dict(tag=i['tag'],protocol=i['protocol'],port=i['port'],network=i['network'],security=i['security'])
+            for i in inventory_all(config) if i['eligible']]
 
 def credential(record,proto):
     return record['password'] if proto=='trojan' else record['uuid']
@@ -192,8 +212,8 @@ def mutate(config,records,request,domain,panel_path):
     if not isinstance(name,str) or not name.strip() or len(name)>80 or any(ord(c)<32 for c in name):
         raise SubscriptionError('Имя подписки: 1–80 символов.')
     tags=request.get('tags')
-    if not isinstance(tags,list) or not 1<=len(tags)<=MAX_INBOUNDS or not all(isinstance(t,str) and 1<=len(t)<=120 for t in tags) or len(set(tags))!=len(tags):
-        raise SubscriptionError('Выберите от 1 до 30 уникальных inbound.')
+    if not isinstance(tags,list) or not tags or not all(isinstance(t,str) and 1<=len(t)<=120 for t in tags) or len(set(tags))!=len(tags):
+        raise SubscriptionError('Выберите хотя бы один inbound с уникальным тегом.')
     path=request.get('path') or (old['path'] if old else new_path())
     validate_path(path,panel_path)
     if any(r['path']==path and r is not old for r in records):
@@ -282,5 +302,5 @@ def project(config,records,domain,key_lookup):
 
 def admin_list(config,records,domain):
     keys=('id','uuid','name','path','tags','enabled','count','missing')
-    return {'ok':True,'domain':domain,'inbounds':inventory(config),
+    return {'ok':True,'domain':domain,'inbounds':inventory_all(config),
             'subscriptions':[dict({k:r.get(k) for k in keys},url='https://'+domain+r['path']) for r in records]}
