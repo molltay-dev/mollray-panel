@@ -1,6 +1,5 @@
 """Scoped Xray DNS interception and explicit Psiphon routing."""
 import ipaddress
-import re
 import urllib.parse
 import copy
 
@@ -25,8 +24,8 @@ def dns_servers(values):
             if ip.is_unspecified or ip.is_multicast: raise ValueError('invalid')
         except ValueError:
             u=urllib.parse.urlsplit(value)
-            if u.scheme not in ('https','https+local','tls','tls+local','tcp','tcp+local') or not u.hostname or u.username or u.password or u.fragment:
-                raise ValueError('DNS: IP либо https://, tls://, tcp:// (без логина и пароля).')
+            if u.scheme not in ('https','https+local','quic+local','tcp','tcp+local') or not u.hostname or u.username or u.password or u.fragment:
+                raise ValueError('DNS: IP либо https://, https+local://, quic+local://, tcp:// (без логина и пароля).')
             if u.port is not None and not 1<=u.port<=65535: raise ValueError('Некорректный DNS порт.')
         if value not in result: result.append(value)
     return result
