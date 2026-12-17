@@ -469,14 +469,23 @@ def awg_runtime():
     except (ValueError,OSError):
         return {}
 
-def awg_profile_apply(state,params):
-    old=read_state('amneziawg')
-    if not old: raise ValueError('Экземпляр AmneziaWG отсутствует.')
-    profile=old.get('profile')
-    if not profile:
-        raise ValueError('Legacy AmneziaWG: создайте отдельный экземпляр для новых профилей.')
-    version=profile['version']
-    modified=dict(old,profile={'version':version,'params':amneziawg.normalize(version,params)})
+def awg_profile_apply(state,params,version=None):
+    if not state: raise ValueError('Экземпляр AmneziaWG отсутствует.')
+    old=state
+    original=state.get('profile') or {}
+    selected=version or original.get('version') or '1.0'
+    if selected not in amneziawg.VERSIONS: raise ValueError('Неизвестная версия AmneziaWG.')
+    if selected!=original.get('version'):
+        if params is not None: raise ValueError('При смене версии используются безопасные стандартные настройки, затем их можно изменить.')
+        profile=amneziawg.presets(selected)
+    else:
+        if not isinstance(params,dict): raise ValueError('Ожидается объект параметров.')
+        updated=dict(params)
+        oldkey=(original.get('params') or {}).get('HeaderProtectionKey')
+        if oldkey and 'HeaderProtectionKey' not in updated:
+            updated['HeaderProtectionKey']=oldkey
+        profile={'version':selected,'params':amneziawg.normalize(selected,updated)}
+    modified=dict(old,profile=profile)
     if amneziawg.changed(old,modified):
         if old.get('clients'):
             raise ValueError('Сначала отзовите всех клиентов: после смены профиля нужны новые конфигурации с синхронными параметрами.')
@@ -644,7 +653,7 @@ def action(request,host,certs):
     if operation=='install': return start_install(kind)
     state=read_state(kind)
     if kind=='amneziawg' and operation=='profile':
-        return awg_profile_apply(state,request.get('params'))
+        return awg_profile_apply(state,request.get('params'),request.get('version'))
     if operation in ('start','stop'):
         if not state: raise ValueError('Экземпляр не настроен.')
         unit={'openvpn':OPENVPN_UNIT,'amneziawg':AWG_UNIT,'trusttunnel':TRUST_UNIT}[kind]
