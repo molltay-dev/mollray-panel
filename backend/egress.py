@@ -77,19 +77,22 @@ def apply(config,request,psiphon):
     old_rules=routing.get('rules',[])
     rules=[r for r in old_rules if r.get('ruleTag') not in RULES]
     # Do not silently break a custom rule referencing a managed outbound.
-    if any(r.get('outboundTag') in managed for r in rules):
+    if any(r.get('outboundTag') in managed and not (is_split(r) and r.get('outboundTag')==PSIPHON_TAG) for r in rules):
         raise ValueError('Пользовательские правила ссылаются на управляемый outbound.')
     out=[o for o in original if o.get('tag') not in managed]
     added=[]
     if dns_tags:
         out.append({'tag':DNS_TAG,'protocol':'dns','settings':{'rules':[{'action':'hijack','qType':'1,28'},{'action':'return','rCode':5}]}})
         added.append({'type':'field','ruleTag':PREFIX+'dns-rule','inboundTag':dns_tags,'port':'53','network':'tcp,udp','outboundTag':DNS_TAG})
-    if ps_tags:
+    split_ps=any(is_split(r) and r.get('outboundTag')==PSIPHON_TAG for r in rules)
+    if ps_tags or split_ps:
         if not psiphon.get('configured') or psiphon.get('state')!='active' or not psiphon.get('outbound'):
             raise ValueError('Сначала запустите Psiphon с приватным SOCKS.')
         proxy=copy.deepcopy(psiphon['outbound'])
         proxy['tag']=PSIPHON_TAG
-        out.extend([proxy,{'tag':BLOCK_TAG,'protocol':'blackhole'}])
+        out.append(proxy)
+    if ps_tags:
+        out.append({'tag':BLOCK_TAG,'protocol':'blackhole'})
         added.extend([{'type':'field','ruleTag':PREFIX+'psiphon-rule','inboundTag':ps_tags,'network':'tcp','outboundTag':PSIPHON_TAG},
                       {'type':'field','ruleTag':PREFIX+'udp-rule','inboundTag':ps_tags,'network':'udp','outboundTag':BLOCK_TAG}])
     # Existing custom rules stay first: explicit existing policy retains priority.
@@ -128,7 +131,7 @@ def routing_targets(config):
             if isinstance(o.get('tag'),str) and o['tag'] and o['tag'] not in excluded
             and names.count(o['tag'])==1]
 
-def routing_read(config):
+def routing_read(config,psiphon=None):
     routing=config.get('routing') or {}
     rules=routing.get('rules') or []
     out=config.get('outbounds') or []
@@ -137,7 +140,10 @@ def routing_read(config):
              'conditions':[k for k in r if k not in ('type','ruleTag','outboundTag','balancerTag','webhook')]}
             for r in rules if not is_split(r) and r.get('ruleTag') not in RULES]
     # Do not expose outbound authentication settings or arbitrary manual rule values.
-    return {'inbounds':tags(config),'targets':routing_targets(config),'rules':managed,
+    targets=routing_targets(config)
+    if not any(t['tag']==PSIPHON_TAG for t in targets) and psiphon_ready(psiphon):
+        targets.append({'tag':PSIPHON_TAG,'protocol':'socks'})
+    return {'inbounds':tags(config),'targets':targets,'rules':managed,
             'manual':custom,'dnsRule':any(r.get('ruleTag')==PREFIX+'dns-rule' for r in rules),
             'psiphonFallback':any(r.get('ruleTag')==PREFIX+'psiphon-rule' for r in rules),
             'default':{'tag':out[0].get('tag','') if out else '', 'protocol':out[0].get('protocol','?') if out else 'freedom'},
@@ -194,7 +200,10 @@ def port_list(value):
         result.append(str(a) if a==b else f'{a}-{b}')
     return ','.join(dict.fromkeys(result))
 
-def routing_apply(config,request):
+def psiphon_ready(psiphon):
+    return bool(psiphon and psiphon.get('configured') and psiphon.get('state')=='active' and psiphon.get('outbound'))
+
+def routing_apply(config,request,psiphon=None):
     cfg=copy.deepcopy(config)
     routing=cfg.setdefault('routing',{})
     if routing.get('script'): raise ValueError('Пользовательский routing script редактируется только через полный JSON.')
@@ -216,6 +225,7 @@ def routing_apply(config,request):
         raise ValueError('Управляемое правило изменено через JSON; исправьте его там.')
     allowed_in=tags(cfg)
     allowed_out={o['tag'] for o in routing_targets(cfg)}|set(SPLIT_OUT)
+    if psiphon_ready(psiphon): allowed_out.add(PSIPHON_TAG)
     added=[];used=set()
     for i,row in enumerate(rows,1):
         try:
@@ -247,6 +257,10 @@ def routing_apply(config,request):
     cfg['outbounds']=[o for o in out if o.get('tag') not in SPLIT_OUT]
     for tag,proto in SPLIT_OUT.items():
         if tag in used: cfg['outbounds'].append({'tag':tag,'protocol':proto})
+    if PSIPHON_TAG in used and not any(o.get('tag')==PSIPHON_TAG for o in out):
+        if not psiphon_ready(psiphon): raise ValueError('Psiphon не запущен.')
+        proxy=copy.deepcopy(psiphon['outbound']);proxy['tag']=PSIPHON_TAG
+        cfg['outbounds'].append(proxy)
     if 'domainStrategy' in request:
         strategy=request['domainStrategy']
         if strategy not in STRATEGIES: raise ValueError('Некорректная domainStrategy.')
