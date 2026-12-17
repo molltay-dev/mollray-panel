@@ -107,9 +107,10 @@ class ProvisionTests(unittest.TestCase):
                 with self.assertRaises(provision.ProvisionError):provision.install_psiphon()
                 cmd.assert_not_called()
             path.write_text('BIND=127.0.0.1\nSOCKS_PORT=1080\n')
-            with patch.object(provision,'PSIPHON_ENV',path),patch.object(provision,'command') as cmd:
+            with patch.object(provision,'PSIPHON_ENV',path),patch.object(provision,'active',return_value=True),patch.object(provision,'psiphon_probe') as probe,patch.object(provision,'command') as cmd:
                 provision.install_psiphon()
-                cmd.assert_called_once_with('systemctl','enable','--now','vps-psiphon',timeout=60)
+                probe.assert_called_once_with('127.0.0.1',1080)
+                cmd.assert_not_called()
     def test_install_job_separate_from_update(self):
         with patch.object(provision,'active',return_value=False),patch.object(provision,'command') as cmd:
             self.assertTrue(provision.start()['ok'])
@@ -123,3 +124,67 @@ class ProvisionTests(unittest.TestCase):
                 state=provision.read_status()
             self.assertEqual(state['web']['state'],'failed')
             self.assertEqual(state['psiphon']['state'],'success')
+
+
+    def test_web_probe_rejects_decoy_even_if_status_200(self):
+        from unittest.mock import MagicMock
+        response=MagicMock()
+        response.status=200
+        response.getheader.return_value='text/html'
+        response.read.return_value=b'<html>site</html>'
+        with patch.object(provision.http.client,'HTTPConnection') as conn:
+            conn.return_value.getresponse.return_value=response
+            with self.assertRaises(provision.ProvisionError):
+                provision.web_probe(DOMAIN,PATH,18080,'a'*32)
+            response.getheader.return_value=provision.RECOVERY_MEDIA
+            response.read.return_value=json.dumps({'v':1,'bootstrap':'a'*43}).encode()
+            provision.web_probe(DOMAIN,PATH,18080,'a'*32)
+            args=conn.return_value.request.call_args
+            import hmac
+            expected=base64.urlsafe_b64encode(hmac.new(b'\xdd'+bytes.fromhex('a'*32),b'tdesktop-web-proxy-bridge-v2\n'+DOMAIN.encode()+b'\n'+PATH.encode(),hashlib.sha256).digest()).decode().rstrip('=')
+            self.assertEqual(args.args[1],'/'+PATH+'/?bridge='+expected)
+            self.assertEqual(args.kwargs['headers']['Accept'],provision.RECOVERY_MEDIA)
+
+    def test_psiphon_probe_uses_socks_remote_dns_and_no_bypass(self):
+        with patch.object(provision,'command') as cmd:
+            provision.psiphon_probe('127.0.0.1',29080)
+            self.assertIn('socks5h://127.0.0.1:29080',cmd.call_args.args)
+            self.assertEqual(cmd.call_args.args[1:4],('-fsS','--noproxy',''))
+        with patch.object(provision,'command',side_effect=provision.ProvisionError('curl failed')):
+            with self.assertRaises(provision.ProvisionError):provision.psiphon_probe('127.0.0.1',29080)
+
+    def test_active_psiphon_is_not_healthy_without_https(self):
+        with patch.object(provision,'psiphon_endpoint',return_value=('127.0.0.1',1080)),patch.object(provision,'active',return_value=True),patch.object(provision,'psiphon_probe',side_effect=provision.ProvisionError('no tunnel')) as probe,patch.object(provision.time,'sleep'):
+            with self.assertRaises(provision.ProvisionError):provision.wait_psiphon()
+            self.assertEqual(probe.call_count,5)
+
+
+    @unittest.skipUnless(__import__('os').environ.get('MOLLRAY_TEST_TELEMT'),'real Telemt binary not configured')
+    def test_real_telemt_authenticates_web_recovery_at_nested_path(self):
+        import os
+        import socket
+        import subprocess
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            site=root/'site';site.mkdir()
+            (site/'index.html').write_text('<html>Test site</html>')
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1',0))
+                port=sock.getsockname()[1]
+            cfg=root/'web.toml'
+            cfg.write_text(provision.make_web_config(DOMAIN,'8.8.8.8',port,PATH,'a'*32).replace('/var/www/mollray',str(site)))
+            with (root/'telemt.log').open('wb') as log:
+                process=subprocess.Popen([os.environ['MOLLRAY_TEST_TELEMT'],'run',str(cfg)],cwd=root,stdout=log,stderr=subprocess.STDOUT)
+                try:
+                    provision.wait_web(port,DOMAIN,PATH,'a'*32)
+                    self.assertIsNone(process.poll())
+                except Exception:
+                    # Do not expose recovery capabilities or user secrets from live VPS;
+                    # this isolated fixture contains only synthetic credentials.
+                    print((root/'telemt.log').read_text(errors='replace')[-6000:])
+                    raise
+                finally:
+                    process.terminate()
+                    try: process.wait(timeout=5)
+                    except subprocess.TimeoutExpired: process.kill();process.wait()
