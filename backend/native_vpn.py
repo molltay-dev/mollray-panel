@@ -104,7 +104,7 @@ def start_install(kind):
 def install(kind):
     import fcntl
     ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
-    os.chmod(ROOT,0o700)
+    os.chmod(ROOT,0o711 if read_state('openvpn') else 0o700)
     directory=folder(kind);directory.mkdir(mode=0o700,exist_ok=True)
     status=directory/'install.json'
     atomic(status,json.dumps({'state':'running','message':'Проверка зависимостей.'}).encode())
@@ -363,9 +363,10 @@ def trust_credentials(clients):
 def trust_probe(host,port):
     context=ssl.create_default_context()
     context.set_alpn_protocols(['h2'])
-    for _ in range(12):
+    deadline=time.monotonic()+6
+    while time.monotonic()<deadline:
         try:
-            with socket.create_connection(('127.0.0.1',port),timeout=1.5) as raw:
+            with socket.create_connection(('127.0.0.1',port),timeout=1) as raw:
                 with context.wrap_socket(raw,server_hostname=host) as tls:
                     if tls.selected_alpn_protocol()=='h2': return
         except OSError: pass
@@ -398,8 +399,14 @@ def start_trust(port,host,cert_name,name):
 def trust_export(state,name):
     if not system_active(TRUST_UNIT): raise ValueError('Запустите TrustTunnel перед экспортом.')
     if not any(x['name']==name for x in state['clients']): raise ValueError('Клиент не найден.')
-    directory=Path('/run/credentials')/TRUST_UNIT
-    result=cmd(str(TRUST_BINARY),str(directory/'vpn.toml'),str(directory/'hosts.toml'),'-c',name,'-a',protocols.endpoint(state['host'],state['port']))
+    directory=trust_paths()
+    vpn,hosts,_=trust_config(directory,state['port'],state['host'],state['cert'])
+    vpn=vpn.replace('/run/credentials/'+TRUST_UNIT+'/credentials.toml',str(directory/'credentials.toml'))
+    hosts=hosts.replace('/run/credentials/'+TRUST_UNIT+'/cert.pem','/etc/letsencrypt/live/'+state['cert']+'/fullchain.pem').replace('/run/credentials/'+TRUST_UNIT+'/key.pem','/etc/letsencrypt/live/'+state['cert']+'/privkey.pem')
+    with tempfile.TemporaryDirectory() as tmp:
+        config=Path(tmp)/'vpn.toml';config.write_text(vpn)
+        tls=Path(tmp)/'hosts.toml';tls.write_text(hosts)
+        result=cmd(str(TRUST_BINARY),str(config),str(tls),'-c',name,'-a',protocols.endpoint(state['host'],state['port']))
     if not result or len(result)>100_000: raise ValueError('Не получен клиентский конфиг.')
     return {'filename':name+'.toml','content':result.decode('utf-8')}
 
@@ -443,13 +450,15 @@ def awg_apply(state,first=False):
     old=AWG_CONFIG.read_bytes() if AWG_CONFIG.exists() else None
     if first and old is not None: raise ValueError('Обнаружен существующий конфиг; не перезаписываем.')
     if not first and old is None: raise ValueError('Управляемый конфиг отсутствует.')
+    if not first and old!=awg_render(read_state('amneziawg')).encode(): raise ValueError('Конфиг AmneziaWG изменён вручную; не перезаписываем.')
+    was_active=system_active(AWG_UNIT)
     atomic(AWG_CONFIG,awg_render(state).encode())
     try:
         if first:
             cmd('systemctl','enable','--now',AWG_UNIT)
-        elif system_active(AWG_UNIT):
+        elif was_active:
             cmd('systemctl','restart',AWG_UNIT)
-        if first and not system_active(AWG_UNIT): raise ValueError('AmneziaWG не запущен.')
+        if (first or was_active) and not system_active(AWG_UNIT): raise ValueError('AmneziaWG не запущен.')
         write_state('amneziawg',state)
     except Exception:
         if old is None:
@@ -457,7 +466,7 @@ def awg_apply(state,first=False):
             AWG_CONFIG.unlink(missing_ok=True)
         else:
             atomic(AWG_CONFIG,old)
-            subprocess.run(['systemctl','restart',AWG_UNIT],check=False,capture_output=True,timeout=20)
+            if was_active: subprocess.run(['systemctl','restart',AWG_UNIT],check=False,capture_output=True,timeout=20)
         raise
 
 def awg_add(state,name,host,first=False):
@@ -555,6 +564,11 @@ def status():
     result.append(outline)
     return result
 
+def renew_trust():
+    state=read_state('trusttunnel')
+    if state and Path(os.environ.get('RENEWED_LINEAGE','')).name==state['cert'] and system_active(TRUST_UNIT):
+        cmd('systemctl','restart',TRUST_UNIT)
+
 def action(request,host,certs):
     kind=request.get('kind');operation=request.get('operation')
     if kind=='outline': return outline_action(request)
@@ -565,6 +579,8 @@ def action(request,host,certs):
         if not state: raise ValueError('Экземпляр не настроен.')
         unit={'openvpn':OPENVPN_UNIT,'amneziawg':AWG_UNIT,'trusttunnel':TRUST_UNIT}[kind]
         cmd('systemctl','enable' if operation=='start' else 'disable','--now',unit)
+        if operation=='start' and not system_active(unit): raise ValueError('Служба не запустилась.')
+        if operation=='start' and kind=='trusttunnel': trust_probe(state['host'],state['port'])
         return {'ok':True,'message':'Состояние службы изменено.'}
     name=protocols.label(request.get('name'))
     export=None
