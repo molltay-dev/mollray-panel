@@ -43,6 +43,16 @@ jobs:
           test -n "$BIN"
           chmod +x "$BIN"
           echo "MOLLRAY_TEST_TRUST=$BIN" >> "$GITHUB_ENV"
+      - name: Build pinned AmneziaWG 3.1 configuration tools
+        run: |
+          git clone --quiet --depth 1 --branch v3.1.20260812 --single-branch https://github.com/amnezia-vpn/amneziawg-tools.git "$RUNNER_TEMP/amneziawg-tools"
+          test "$(git -C "$RUNNER_TEMP/amneziawg-tools" rev-parse HEAD)" = "ee0f0a9aa34ff0a0da4b3433b9512781cfe02843"
+          make -C "$RUNNER_TEMP/amneziawg-tools/src" -j2 wg
+          mkdir -p "$RUNNER_TEMP/awg-bin"
+          install -m 0755 "$RUNNER_TEMP/amneziawg-tools/src/wg" "$RUNNER_TEMP/awg-bin/awg"
+          install -m 0755 "$RUNNER_TEMP/amneziawg-tools/src/wg-quick/linux.bash" "$RUNNER_TEMP/awg-bin/awg-quick"
+          echo "MOLLRAY_TEST_AWG=$RUNNER_TEMP/awg-bin/awg" >> "$GITHUB_ENV"
+          echo "MOLLRAY_TEST_AWG_QUICK=$RUNNER_TEMP/awg-bin/awg-quick" >> "$GITHUB_ENV"
       - name: Test Python backend
         run: |
           python3 -m compileall -q backend

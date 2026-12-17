@@ -31,6 +31,7 @@ from cryptography.x509.oid import NameOID, ExtendedKeyUsageOID
 
 import protocols
 import provision
+import amneziawg
 
 ROOT=Path('/var/lib/mollray-vpn')
 OPENVPN_CONFIG=Path('/etc/openvpn/server/mollray.conf')
@@ -46,6 +47,11 @@ TRUST_ASSETS={
 OPENVPN_PREFIX='10.78.0.0/24'
 AWG_CONFIG=Path('/etc/amnezia/amneziawg/mollray-awg.conf')
 AWG_UNIT='awg-quick@mollray-awg.service'
+AWG_INSTANCE_UNIT=Path('/etc/systemd/system/awg-quick@mollray-awg.service')
+AWG_TOOLS_TAG='v3.1.20260812'
+AWG_TOOLS_SHA='ee0f0a9aa34ff0a0da4b3433b9512781cfe02843'
+AWG_GO_TAG='v3.1.20260828'
+AWG_GO_SHA='b5928efb6ca19f0153958460c3d141f04abc5c2e'
 OUTLINE_FILE='outline.json'
 INSTALLABLE=('openvpn','trusttunnel','amneziawg')
 
@@ -113,6 +119,8 @@ def install(kind):
             fcntl.flock(lock,fcntl.LOCK_EX)
             if kind=='trusttunnel':
                 fetch_trust_binary()
+            elif kind=='amneziawg':
+                build_amneziawg()
             else:
                 package={'openvpn':'openvpn','amneziawg':'amneziawg-tools'}[kind]
                 binary={'openvpn':'openvpn','amneziawg':'awg'}[kind]
@@ -128,6 +136,87 @@ def install(kind):
     except (OSError,ValueError,subprocess.SubprocessError,tarfile.TarError) as error:
         result={'state':'failed','message':str(error)[:200]+'; см. journalctl -u mollray-vpn-install-'+kind+'.service'}
     atomic(status,json.dumps(result,ensure_ascii=False).encode())
+
+def clone_official(name,tag,commit,destination):
+    """Only build an exact reviewed upstream commit; never execute install.sh."""
+    repository={'tools':'amneziawg-tools','go':'amneziawg-go'}[name]
+    url='https://github.com/amnezia-vpn/'+repository+'.git'
+    subprocess.run(['git','clone','--quiet','--depth','1','--branch',tag,'--single-branch',
+                    url,str(destination)],check=True,capture_output=True,timeout=150)
+    head=cmd('git','-C',str(destination),'rev-parse','HEAD',timeout=10).decode().strip()
+    if head!=commit: raise ValueError('SHA исходного кода '+repository+' не совпадает.')
+
+def build_amneziawg():
+    """Explicit installation action. Do not overwrite another provider's files."""
+    needed=('awg','awg-quick','amneziawg-go')
+    present=[shutil.which(x) for x in needed]
+    if all(present):
+        amneziawg.compatibility('3.1',cmd('awg','--version',timeout=5).decode(errors='replace'))
+        version=cmd('amneziawg-go','--version',timeout=5).decode(errors='replace')
+        if not re.search(r'3\.1(?:\.|\b)',version): raise ValueError('Установлен старый amneziawg-go; обновите вручную.')
+        return
+    if any(present):
+        raise ValueError('Обнаружена неполная или старая установка AWG. Обновите все три бинарника вручную: awg, awg-quick, amneziawg-go.')
+    env=dict(os.environ,DEBIAN_FRONTEND='noninteractive')
+    for args in [('apt-get','update'),('apt-get','install','-y','--no-install-recommends','git','make','gcc','golang-go','ca-certificates')]:
+        subprocess.run(args,env=env,check=True,capture_output=True,stdin=subprocess.DEVNULL,timeout=350)
+    go_version=cmd('go','version',timeout=5).decode(errors='replace')
+    v=re.search(r'go([0-9]+)\.([0-9]+)',go_version)
+    if not v or (int(v.group(1)),int(v.group(2)))<(1,25):
+        raise ValueError('Для сборки AmneziaWG 3.1 нужен Go ≥1.25; обновите Go и повторите установку.')
+    with tempfile.TemporaryDirectory() as tmp:
+        base=Path(tmp);tools=base/'amneziawg-tools';go=base/'amneziawg-go'
+        clone_official('tools',AWG_TOOLS_TAG,AWG_TOOLS_SHA,tools)
+        clone_official('go',AWG_GO_TAG,AWG_GO_SHA,go)
+        subprocess.run(['make','-C',str(tools/'src'),'-j2','wg'],check=True,capture_output=True,timeout=180)
+        goenv=dict(os.environ,GOTOOLCHAIN='local')
+        subprocess.run(['go','build','-trimpath','-o',str(base/'amneziawg-go.bin'),'.'],
+                       cwd=go,env=goenv,check=True,capture_output=True,timeout=450)
+        pending=[('awg',tools/'src'/'wg'),('awg-quick',tools/'src'/'wg-quick'/'linux.bash'),
+                 ('amneziawg-go',base/'amneziawg-go.bin')]
+        for name,path in pending:
+            if not path.is_file() or path.stat().st_size==0 or (Path('/usr/local/bin')/name).exists():
+                raise ValueError('Невозможно безопасно установить '+name+'.')
+        installed=[]
+        try:
+            for name,path in pending:
+                destination=Path('/usr/local/bin')/name
+                atomic(destination,path.read_bytes(),0o755)
+                installed.append(destination)
+            amneziawg.compatibility('3.1',cmd('/usr/local/bin/awg','--version',timeout=5).decode(errors='replace'))
+            version=cmd('/usr/local/bin/amneziawg-go','--version',timeout=5).decode(errors='replace')
+            if not re.search(r'3\.1(?:\.|\b)',version):
+                raise ValueError('Проверка версии amneziawg-go не прошла.')
+        except Exception:
+            for path in installed: path.unlink(missing_ok=True)
+            raise
+
+def awg_ensure_unit():
+    path=shutil.which('awg-quick')
+    if not path: raise ValueError('Нет awg-quick.')
+    if not path.startswith(('/usr/bin/','/usr/local/bin/')):
+        raise ValueError('Непроверенный путь awg-quick.')
+    unit=f"""[Unit]
+Description=mollray AmneziaWG managed interface
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart={path} up mollray-awg
+ExecStop={path} down mollray-awg
+TimeoutStartSec=40
+TimeoutStopSec=30
+[Install]
+WantedBy=multi-user.target
+"""
+    if AWG_INSTANCE_UNIT.exists():
+        if AWG_INSTANCE_UNIT.read_text()!=unit:
+            raise ValueError('Служба AmneziaWG была изменена вручную, не перезаписываем.')
+        return False
+    atomic(AWG_INSTANCE_UNIT,unit.encode(),0o644)
+    cmd('systemctl','daemon-reload',timeout=10)
+    return True
 
 def fetch_trust_binary():
     arch=platform.machine()
@@ -446,35 +535,94 @@ def trust_modify(state,name,remove=False):
     if not remove and active: return trust_export(state,name)
     return None
 
+def awg_tools_ready(profile):
+    """Check user-space configuration parser, not just the executable name."""
+    version=profile.get('version') if profile else '1.0'
+    if not package_installed('awg') or not package_installed('awg-quick'):
+        raise ValueError('Установите awg и awg-quick от AmneziaWG.')
+    result=cmd('awg','--version',timeout=5).decode(errors='replace')
+    amneziawg.compatibility(version,result)
+
+def awg_runtime():
+    """Only publish safe, non-secret handshake and transfer counters."""
+    if not system_active(AWG_UNIT): return {}
+    def parse(name):
+        lines=cmd('awg','show','mollray-awg',name,timeout=5).decode(errors='replace')
+        return [row.split('\t') for row in lines.splitlines() if row.strip()]
+    try:
+        handshakes={row[0]:int(row[1]) for row in parse('latest-handshakes') if len(row)==2 and re.fullmatch(r'[0-9]+',row[1])}
+        transfers={row[0]:(int(row[1]),int(row[2])) for row in parse('transfer') if len(row)==3 and row[1].isdigit() and row[2].isdigit()}
+        return {key:{'lastHandshake':handshakes.get(key,0),'rxBytes':transfers.get(key,(0,0))[0],
+                     'txBytes':transfers.get(key,(0,0))[1]} for key in set(handshakes)|set(transfers)}
+    except (ValueError,OSError):
+        return {}
+
+def awg_profile_apply(state,params,version=None):
+    if not state: raise ValueError('Экземпляр AmneziaWG отсутствует.')
+    old=state
+    original=state.get('profile') or {}
+    selected=version or original.get('version') or '1.0'
+    if selected not in amneziawg.VERSIONS: raise ValueError('Неизвестная версия AmneziaWG.')
+    if selected!=original.get('version'):
+        if params is not None: raise ValueError('При смене версии используются безопасные стандартные настройки, затем их можно изменить.')
+        profile=amneziawg.presets(selected)
+    else:
+        if not isinstance(params,dict): raise ValueError('Ожидается объект параметров.')
+        updated=dict(params)
+        oldkey=(original.get('params') or {}).get('HeaderProtectionKey')
+        if oldkey and 'HeaderProtectionKey' not in updated:
+            updated['HeaderProtectionKey']=oldkey
+        profile={'version':selected,'params':amneziawg.normalize(selected,updated)}
+    modified=dict(old,profile=profile)
+    if amneziawg.changed(old,modified):
+        if old.get('clients'):
+            raise ValueError('Сначала отзовите всех клиентов: после смены профиля нужны новые конфигурации с синхронными параметрами.')
+        awg_apply(modified)
+    return {'ok':True,'message':'Параметры AmneziaWG сохранены.'}
+
 def awg_render(state):
     result=f"""[Interface]
 PrivateKey = {state['private']}
 Address = 10.79.0.1/24
 ListenPort = {state['port']}
-"""
+{amneziawg.render_params(state)}"""
     for c in state['clients']:
         result+=f"\n[Peer]\nPublicKey = {c['public']}\nPresharedKey = {c['psk']}\nAllowedIPs = {c['address']}\n"
     return result
 
 def awg_apply(state,first=False):
     if not package_installed('awg') or not package_installed('awg-quick'): raise ValueError('Установите совместимый AmneziaWG.')
+    awg_tools_ready(state.get('profile'))
     old=AWG_CONFIG.read_bytes() if AWG_CONFIG.exists() else None
     if first and old is not None: raise ValueError('Обнаружен существующий конфиг; не перезаписываем.')
     if not first and old is None: raise ValueError('Управляемый конфиг отсутствует.')
     if not first and old!=awg_render(read_state('amneziawg')).encode(): raise ValueError('Конфиг AmneziaWG изменён вручную; не перезаписываем.')
     was_active=system_active(AWG_UNIT)
+    unit_created=False
+    if first: unit_created=awg_ensure_unit()
     atomic(AWG_CONFIG,awg_render(state).encode())
     try:
+        # The installed awg-quick parser checks interface configuration first.
+        cmd('awg-quick','strip',str(AWG_CONFIG),timeout=10)
         if first:
             cmd('systemctl','enable','--now',AWG_UNIT)
         elif was_active:
             cmd('systemctl','restart',AWG_UNIT)
         if (first or was_active) and not system_active(AWG_UNIT): raise ValueError('AmneziaWG не запущен.')
+        if first or was_active:
+            live=cmd('awg','showconf','mollray-awg',timeout=5).decode(errors='replace')
+            for line in amneziawg.render_params(state).splitlines():
+                key,value=line.split(' = ',1)
+                if not re.search(r'(?im)^'+re.escape(key)+r'\s*=\s*'+re.escape(value)+r'\s*$',live):
+                    raise ValueError('Работающий AmneziaWG не применил параметр '+key+'. Проверьте версию ядра/userspace.')
         write_state('amneziawg',state)
     except Exception:
         if old is None:
             subprocess.run(['systemctl','disable','--now',AWG_UNIT],check=False,capture_output=True,timeout=20)
             AWG_CONFIG.unlink(missing_ok=True)
+            if unit_created:
+                AWG_INSTANCE_UNIT.unlink(missing_ok=True)
+                subprocess.run(['systemctl','daemon-reload'],check=False,capture_output=True,timeout=10)
         else:
             atomic(AWG_CONFIG,old)
             if was_active: subprocess.run(['systemctl','restart',AWG_UNIT],check=False,capture_output=True,timeout=20)
@@ -491,7 +639,7 @@ def awg_add(state,name,host,first=False):
     content=f"""[Interface]
 PrivateKey = {private}
 Address = {address}
-
+{amneziawg.render_params(state)}
 [Peer]
 PublicKey = {protocols.public_key(state['private'])}
 PresharedKey = {psk}
@@ -557,9 +705,22 @@ def status():
                                 ('amneziawg',AWG_UNIT,package_installed('awg') and package_installed('awg-quick')),
                                 ('trusttunnel',TRUST_UNIT,TRUST_BINARY.is_file())]:
         state=read_state(kind)
-        result.append({'kind':kind,'installed':available,'configured':bool(state),'active':system_active(unit),
-                       'port':state.get('port') if state else None,'clients':[{'name':x['name'],'address':x.get('address',''),'expires':x.get('expires','')} for x in state.get('clients',[])] if state else [],
-                       'install':install_state(kind)})
+        live=awg_runtime() if kind=='amneziawg' and state else {}
+        rows=[]
+        for x in state.get('clients',[]) if state else []:
+            item={'name':x['name'],'address':x.get('address',''),'expires':x.get('expires','')}
+            if kind=='amneziawg': item.update(live.get(x['public'],{}))
+            rows.append(item)
+        record={'kind':kind,'installed':available,'configured':bool(state),'active':system_active(unit),
+                'port':state.get('port') if state else None,'clients':rows,'install':install_state(kind)}
+        if kind=='amneziawg':
+            record['profile']=amneziawg.export_profile(state) if state else None
+            if available:
+                try:
+                    record['toolsVersion']=cmd('awg','--version',timeout=5).decode(errors='replace').strip()[:100]
+                    if state and state.get('profile'): amneziawg.compatibility(state['profile']['version'],record['toolsVersion'])
+                except ValueError as error: record['compatibilityError']=str(error)
+        result.append(record)
     outline={'kind':'outline','configured':False,'clients':[]}
     settings=outline_settings()
     if settings:
@@ -582,8 +743,13 @@ def action(request,host,certs):
     kind=request.get('kind');operation=request.get('operation')
     if kind=='outline': return outline_action(request)
     if kind not in INSTALLABLE: raise ValueError('Неизвестный движок.')
+    if kind=='amneziawg' and operation=='profile_defaults':
+        version=request.get('version','3.1')
+        return {'ok':True,'profile':amneziawg.presets(version),'message':'Новый шаблон AmneziaWG; параметры ещё не применены.'}
     if operation=='install': return start_install(kind)
     state=read_state(kind)
+    if kind=='amneziawg' and operation=='profile':
+        return awg_profile_apply(state,request.get('params'),request.get('version'))
     if operation in ('start','stop'):
         if not state: raise ValueError('Экземпляр не настроен.')
         unit={'openvpn':OPENVPN_UNIT,'amneziawg':AWG_UNIT,'trusttunnel':TRUST_UNIT}[kind]
@@ -602,7 +768,10 @@ def action(request,host,certs):
             port_available(port)
             check_private_subnet('10.79.0.0/24')
             if not package_installed('awg') or not package_installed('awg-quick'): raise ValueError('Установите совместимый AmneziaWG.')
-            export=awg_add({'port':port,'private':protocols.keypair()[0],'clients':[]},name,host,True)
+            version=request.get('version','3.1')
+            profile=amneziawg.presets(version)
+            if 'params' in request: profile['params']=amneziawg.normalize(version,request['params'])
+            export=awg_add({'port':port,'private':protocols.keypair()[0],'clients':[],'profile':profile},name,host,True)
         else:
             cert=next((c['name'] for c in certs if host in c.get('domains',[])),None)
             if not cert: raise ValueError('Нет сертификата Certbot для публичного домена.')

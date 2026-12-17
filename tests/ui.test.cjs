@@ -496,3 +496,48 @@ test('routing workspace adds outbound and validates section without editing inbo
  await waitFor(()=>d.querySelector('#alert').textContent==='Готово');
  }finally{dom.window.close()}
 });
+
+
+test('AmneziaWG version and custom profile are submitted to the native engine',async()=>{
+ const state={ok:true,revision:'original',xray:[],native:[{kind:'amneziawg',installed:true,configured:false,active:false,clients:[]}]};
+ const {dom,d,button,field,change,calls}=await setup(config,{'api/vpn':state,'api/vpn/action':options=>{
+ const payload=JSON.parse(options.body);
+ return payload.operation==='profile_defaults'
+ ? {ok:true,profile:{version:payload.version,params:{Jc:'3',Jmin:'40',Jmax:'90',S1:'16',S2:'16',S3:'16',S4:'16',H1:'1',H2:'2',H3:'3',H4:'4'}}}
+ : {ok:true,message:'Сохранено.'}
+ }});
+ try{
+ button('VPN-протоколы').click();await waitFor(()=>button('AmneziaWG'));button('AmneziaWG').click();
+ assert.ok(field('Версия AmneziaWG'));
+ change(field('Версия AmneziaWG'),'3.1');
+ d.querySelector('.vpn-engine details').open=true;
+ button('Сгенерировать шаблон').click();
+ await waitFor(()=>d.querySelector('textarea[aria-label="Параметры AmneziaWG JSON"]')?.value.includes('"Jc"'));
+ const editor=d.querySelector('textarea[aria-label="Параметры AmneziaWG JSON"]');
+ const profile=JSON.parse(editor.value);profile.Jc='4';editor.value=JSON.stringify(profile);
+ field('Имя клиента').value='alice';
+ button('Создать экземпляр').click();
+ const saved=await waitFor(()=>calls.find(c=>c.url==='api/vpn/action'&&JSON.parse(c.options.body).operation==='create'));
+ const payload=JSON.parse(saved.options.body);
+ assert.equal(payload.version,'3.1');assert.equal(payload.params.Jc,'4');
+ assert.equal(payload.name,'alice');assert.equal(payload.port,51821);
+ await waitFor(()=>d.querySelector('#alert').textContent==='Сохранено.');
+ }finally{dom.window.close()}
+});
+
+test('AmneziaWG profile editor hides header key and guards active clients',async()=>{
+ const state={ok:true,revision:'original',xray:[],native:[{kind:'amneziawg',installed:true,configured:true,active:true,
+   port:51821,clients:[{name:'alice',address:'10.79.0.2/32',lastHandshake:1700000000,rxBytes:1048576,txBytes:2097152}],
+   profile:{version:'3.1',params:{Jc:'3',Jmin:'40',Jmax:'90',S1:'16',S2:'16',S3:'16',S4:'16',
+      H1:'1',H2:'2',H3:'3',H4:'4',HeaderProtectionKey:'(скрыт)'}}}]};
+ const {dom,d,button}=await setup(config,{'api/vpn':state});
+ try{
+ button('VPN-протоколы').click();await waitFor(()=>button('AmneziaWG'));button('AmneziaWG').click();
+ assert.ok(button('Применить профиль').disabled);
+ const editor=d.querySelector('textarea[aria-label="Редактор параметров AmneziaWG"]');
+ assert.ok(editor);assert.doesNotMatch(editor.value,/HeaderProtectionKey/);
+ assert.match(d.querySelector('.vpn-engine').textContent,/отзовите всех клиентов/i);
+ assert.match(d.querySelector('.vpn-engine').textContent,/Handshake/);
+ assert.match(d.querySelector('.vpn-engine').textContent,/МиБ/);
+ }finally{dom.window.close()}
+});

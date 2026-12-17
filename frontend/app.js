@@ -295,7 +295,7 @@ async function vpnPage(){
  wireguard:'Входящий WireGuard в Xray. Маршрутизация ядра работает для его трафика; системный TUN и изменение firewall не нужны.',
  'outline-compatible':'Совместимый с приложением Outline ключ ss://, обслуживаемый Xray, а не официальным Outline Server.',
  openvpn:'Отдельная служба, собственный CA, индивидуальные сертификаты, TLS Crypt v2, AEAD и CRL. На этом этапе — частная сеть 10.78.0.0/24, без автоматического интернет-шлюза.',
- amneziawg:'Отдельный интерфейс awg-quick, частная сеть 10.79.0.0/24. Нужен совместимый пакет и модуль/реализация ядра; параметры специальных версий AWG пока не настраиваются.',
+ amneziawg:'AmneziaWG 1.0 / 1.5 / 2.0 / 3.0 / 3.1: отдельный awg-quick, персональные ключи, редактируемые параметры и экспорт синхронных конфигов. Нужен совместимый движок. Частная сеть 10.79.0.0/24, без NAT.',
  trusttunnel:'Отдельная служба HTTPS/HTTP2, сертификат существующего домена, собственные учётные записи, доступ к приватной сети сервера отключён.',
  outline:'Управление уже установленным Outline Server через локальный HTTPS API с проверкой SHA256 сертификата. Автоматической установки shadowbox нет.'
  };
@@ -327,8 +327,24 @@ async function vpnPage(){
  const name=field(form,'Имя клиента','');
  const port=withPort?field(form,'Порт',({wireguard:51820,'outline-compatible':8388,openvpn:1194,amneziawg:51821,trusttunnel:24443})[kind],null,'number'):null;
  if(port){port.min='1024';port.max='65535'}
+ let version=null,advanced=null;
+ if(withPort&&kind==='amneziawg'){
+ version=field(form,'Версия AmneziaWG','3.1',['1.0','1.5','2.0','3.0','3.1']);
+ const details=create('details');details.append(create('summary','Дополнительные параметры AmneziaWG'));
+ details.append(create('p','Стандартные параметры генерируются на сервере. Для ручной настройки нажмите «Сгенерировать шаблон», измените только нужные значения JSON. Ключ HeaderProtectionKey не публикуйте.','muted'));
+ const preview=button('Сгенерировать шаблон',async()=>{
+ const result=await act(()=>request('vpn/action','POST',{kind,operation:'profile_defaults',version:version.value}));
+ if(result&&preview.isConnected)advanced.value=JSON.stringify(result.profile.params,null,2)
+ });
+ version.onchange=()=>{if(advanced)advanced.value=''};
+ details.append(preview);
+ advanced=create('textarea',undefined,'editor');advanced.setAttribute('aria-label','Параметры AmneziaWG JSON');advanced.spellcheck=false;advanced.placeholder='Пусто — стандартный профиль. Заполнено — точный JSON-объект.';
+ details.append(advanced);form.append(details)
+ }
  form.append(button(withPort?'Создать экземпляр':'Добавить клиента',()=>{
  const extra={name:name.value.trim()};if(tag)extra.tag=tag;if(port)extra.port=Number(port.value);
+ if(version)extra.version=version.value;
+ if(advanced?.value.trim()){try{extra.params=JSON.parse(advanced.value)}catch(e){flash('Неправильный JSON: '+e.message,true);return}}
  if(!extra.name){flash('Введите имя клиента.',true);return}
  operate(kind,operation,extra)
  },'primary'));parent.append(form)
@@ -338,7 +354,7 @@ async function vpnPage(){
  for(const label of ['Клиент','Адрес / срок','Действия'])head.append(create('th',label));table.append(head);
  for(const row of rows||[]){
  const tr=create('tr'),actions=create('td'),name=row.id??row.name;
- tr.append(create('td',row.label?row.label+' · '+name:name),create('td',[row.address,row.expires,row.port].filter(Boolean).join(' · ')||'—'));
+ tr.append(create('td',row.label?row.label+' · '+name:name),create('td',[row.address,row.expires,row.port,row.lastHandshake?'Handshake: '+new Date(row.lastHandshake*1000).toLocaleString('ru-RU'):null,Number.isFinite(row.rxBytes)?'↓ '+(row.rxBytes/1048576).toFixed(2)+' МиБ':null,Number.isFinite(row.txBytes)?'↑ '+(row.txBytes/1048576).toFixed(2)+' МиБ':null].filter(Boolean).join(' · ')||'—'));
  if(['outline-compatible','outline','trusttunnel'].includes(kind))actions.append(button('Ключ',()=>operate(kind,kind==='outline'?'export':'export_peer',{name,...(tag?{tag}:{})})));
  actions.append(button('Отозвать',()=>operate(kind,kind==='outline'?'revoke':'revoke_peer',{name,...(tag?{tag}:{})}),'danger'));tr.append(actions);table.append(tr)
  }
@@ -365,6 +381,35 @@ async function vpnPage(){
  }
  body.append(create('p',info.active?'Служба активна':info.configured?'Настроена, остановлена':info.installed?'Движок установлен':'Движок не установлен',info.active?'pill up':'pill down'));
  if(info.install?.message)body.append(create('p',info.install.message,info.install.state==='failed'?'notice':'muted'));
+ if(selected==='amneziawg'){
+ if(info.toolsVersion)body.append(create('p','Установленные инструменты: '+info.toolsVersion,'muted'));
+ if(info.compatibilityError)body.append(create('p',info.compatibilityError,'notice'));
+ if(info.profile){
+ const profile=info.profile;
+ const panel=create('fieldset');panel.append(create('legend','Протокол AmneziaWG · '+profile.version));
+ const versions=field(panel,'Версия протокола',profile.version,['1.0','1.5','2.0','3.0','3.1']);
+ const note=create('p','Параметры сервера и клиентов должны совпадать. После смены версии или параметров старые конфиги недействительны. Сначала отзовите всех клиентов, затем создайте новые подключения.','notice');panel.append(note);
+ const textarea=create('textarea',undefined,'editor');textarea.setAttribute('aria-label','Редактор параметров AmneziaWG');textarea.spellcheck=false;
+ const visible=Object.fromEntries(Object.entries(profile.params||{}).filter(([k,v])=>k!=='HeaderProtectionKey'&&v!=='(скрыт)'));
+ textarea.value=JSON.stringify(visible,null,2);
+ const hiddenNote=create('p','HeaderProtectionKey скрыт в панели и сохраняется на сервере; полный набор параметров входит только в новые клиентские конфиги. Для генерации нового ключа переключите версию после удаления клиентов.','muted');
+ const refresh=()=>{textarea.hidden=versions.value!==profile.version;hiddenNote.hidden=versions.value!==profile.version};
+ versions.onchange=refresh;refresh();
+ const disabled=info.clients?.length>0;
+ if(disabled)panel.append(create('p','Настройки заблокированы: есть действующие клиенты. Отзовите их перед изменением профиля.','notice'));
+ panel.append(textarea,hiddenNote);
+ const save=button('Применить профиль',()=>{
+ let extra={version:versions.value};
+ if(versions.value===profile.version){try{extra.params=JSON.parse(textarea.value)}catch(e){flash('Неправильный JSON: '+e.message,true);return}}
+ operate('amneziawg','profile',extra)
+ },'primary');
+ save.disabled=disabled;panel.append(save);body.append(panel)
+ }else if(info.configured){
+ body.append(create('p','Профиль отсутствует (старый экземпляр). Для обновления сначала отзовите всех клиентов, затем выберите версию.','notice'));
+ const panel=create('fieldset'),version=field(panel,'Перевести экземпляр на версию','3.1',['1.0','1.5','2.0','3.0','3.1']);
+ const buttonProfile=button('Создать новый профиль',()=>operate('amneziawg','profile',{version:version.value}),'primary');buttonProfile.disabled=(info.clients||[]).length>0;panel.append(buttonProfile);body.append(panel)
+ }
+ }
  if(!info.installed)body.append(button('Установить движок',()=>operate(selected,'install'),'primary'));
  if(info.installed&&!info.configured)clientForm(body,selected,'create',null,true);
  if(info.configured){
