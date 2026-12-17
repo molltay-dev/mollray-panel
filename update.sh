@@ -81,7 +81,7 @@ for attempt in range(10):
                 raise RuntimeError('Agent status failed')
         url='http://127.0.0.1:'+env['MOLLRAY_PANEL_PORT']+env['MOLLRAY_PANEL_PATH']
         with urllib.request.urlopen(url,timeout=3) as r:
-            assert r.status==200 and b'MollRay' in r.read()
+            assert r.status==200 and b'mollray' in r.read().lower()
         # Even the management path is inaccessible through the public feed router.
         req=urllib.request.Request(url,headers={'X-MollRay-Public':'1'})
         try:

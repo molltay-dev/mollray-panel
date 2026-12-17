@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 umask 077
 
-# MollRay Panel bootstrap. Supported: fresh Debian 12/13 and Ubuntu 24.04 VPS.
+# mollray Panel bootstrap. Supported: fresh Debian 12/13 and Ubuntu 24.04 VPS.
 # Installs dependencies, provisions HTTPS and a random-path protected panel.
 # Telemt includes WEB Proxy mode; it is not exposed until routing and configuration are defined.
 
@@ -33,7 +33,7 @@ print(''.join(secrets.choice(abc) for _ in range(n)))
 PY
 }
 
-log 'Установка MollRay (работает только на подготовленном VPS без конфликтующего сайта Nginx).'
+log 'Установка mollray (работает только на подготовленном VPS без конфликтующего сайта Nginx).'
 read -rp 'Домен (например panel.example.com): ' DOMAIN
 DOMAIN=${DOMAIN,,}
 [[ $DOMAIN =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ && $DOMAIN == *.* && ${#DOMAIN} -le 253 && $DOMAIN != *..* ]] || fail 'Некорректный домен.'
@@ -78,7 +78,7 @@ chmod 0755 /var/lib/letsencrypt /var/lib/letsencrypt/.well-known /var/lib/letsen
 install -d -m 0700 "$CONFIG_DIR"
 install -d -m 0755 "$APP_DIR"
 cat > "$WEB_DIR/index.html" <<'HTML'
-<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Welcome</title><style>body{font-family:system-ui;max-width:680px;margin:12vh auto;padding:24px;color:#243041}h1{font-size:2rem}</style></head><body><h1>Сайт работает</h1><p>Это стартовая страница Nginx. Управление сайтом появится в панели MollRay.</p></body></html>
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Welcome</title><style>body{font-family:system-ui;max-width:680px;margin:12vh auto;padding:24px;color:#243041}h1{font-size:2rem}</style></head><body><h1>Сайт работает</h1><p>Это стартовая страница Nginx. Управление сайтом появится в панели mollray.</p></body></html>
 HTML
 chmod 0644 "$WEB_DIR/index.html"
 cat > "$NGINX_SITE" <<NGINX
@@ -185,7 +185,7 @@ python3 -m compileall -q "$APP_DIR"
 node --check "$APP_DIR/frontend/app.js"
 cat > "$SERVICE_FILE" <<SERVICE
 [Unit]
-Description=MollRay Panel (loopback only)
+Description=mollray Panel (loopback only)
 After=network.target
 [Service]
 Type=simple
@@ -207,7 +207,7 @@ WantedBy=multi-user.target
 SERVICE
 cat > "$AGENT_SERVICE" <<SERVICE
 [Unit]
-Description=MollRay allowlisted privileged local agent
+Description=mollray allowlisted privileged local agent
 After=local-fs.target
 [Service]
 Type=simple

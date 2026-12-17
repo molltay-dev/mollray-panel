@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Authenticated developer-only interface for MollRay; listener is loopback-only."""
+"""Authenticated developer-only interface for mollray; listener is loopback-only."""
 import base64
 import io
 import hashlib
@@ -38,12 +38,12 @@ LOGIN_HTML = '''<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>MollRay — Вход</title>
+  <title>mollray — Вход</title>
   <link rel="stylesheet" href="{base}style.css">
 </head>
 <body class="login-page">
   <header class="login-header">
-    <div class="brand">◈ MollRay <small>DEVELOPER</small></div>
+    <div class="brand">◈ mollray <small>DEVELOPER</small></div>
     <span class="login-header-caption">Панель управления</span>
   </header>
   <main class="login-main">
@@ -65,7 +65,7 @@ LOGIN_HTML = '''<!doctype html>
         <button type="submit" class="primary">Войти</button>
       </form>
     </section>
-    <p class="login-footer muted">MollRay · Developer</p>
+    <p class="login-footer muted">mollray · Developer</p>
   </main>
 </body>
 </html>'''
@@ -105,7 +105,13 @@ def encrypted_subscription(request):
     url='https://'+SITE_DOMAIN+record['path']
     format=request.get('format','links')
     if format not in ('links','json'): raise ValueError('Неизвестный формат подписки.')
-    if format=='json': url+='?format=json'
+    query={}
+    if format=='json': query['format']='json'
+    if request.get('node'):
+        node=request['node']
+        if not isinstance(node,str) or node not in record['tags']: raise ValueError('Подключение не найдено.')
+        query['node']=node
+    if query: url+='?'+urllib.parse.urlencode(query)
     provider=request.get('provider')
     if provider=='incy':
         from incy_link_encoder import encrypt_link
@@ -136,7 +142,7 @@ VE0tje7twWXL5Gb1sfcXRzsCAwEAAQ==
         def redirect_request(self,*args,**kwargs):
             return None
     req=urllib.request.Request('https://crypto.happ.su/api-v2.php',
-        data=json.dumps({'url':url}).encode(),headers={'Content-Type':'application/json','Accept':'application/json, text/plain, */*','User-Agent':'MollRay/0.6'},method='POST')
+        data=json.dumps({'url':url}).encode(),headers={'Content-Type':'application/json','Accept':'application/json, text/plain, */*','User-Agent':'mollray/0.6'},method='POST')
     try:
         # Only the selected public subscription URL is sent; never keys or admin URL.
         with urllib.request.build_opener(NoRedirect()).open(req,timeout=12) as response:
@@ -207,6 +213,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (OSError,ValueError):
             return self.respond(503,b'Unavailable','text/plain; charset=utf-8')
         if not record: return self.respond(404,b'Not found','text/plain; charset=utf-8')
+        query=urllib.parse.parse_qs(parsed.query)
+        if 'node' in query:
+            try:
+                if len(query['node'])!=1: raise ValueError()
+                record=subscriptions.select_feed_node(record,query['node'][0])
+            except (ValueError,TypeError,KeyError):
+                return self.respond(404,b'Not found','text/plain; charset=utf-8')
         title='base64:'+base64.b64encode(record['name'].encode()).decode()
         headers={'profile-title':title,'profile-update-interval':'12','subscription-userinfo':subscriptions.usage_header(record)}
         json_format=urllib.parse.parse_qs(parsed.query).get('format')==['json']
@@ -232,6 +245,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except (ValueError,TypeError,KeyError,UnicodeError):
                 return self.respond(503,b'JSON subscription unavailable','text/plain; charset=utf-8')
             return self.respond(200,body,'application/json; charset=utf-8',headers)
+        try:
+            routing=subscriptions.ordinary_routing(record,'incy' if 'incy' in self.headers.get('User-Agent','').lower() else 'happ')
+            if routing: headers['routing']=routing
+        except (ValueError,OSError,TypeError,KeyError):
+            return self.respond(200,subscriptions.warning_feed('Выберите JSON-подписку для этой маршрутизации'),'text/plain; charset=utf-8',headers)
         return self.respond(200,record['feed'].encode('ascii'),'text/plain; charset=utf-8',headers)
     def do_HEAD(self):
         if self.headers.get('X-MollRay-Public')=='1': return self.public_feed()
@@ -249,7 +267,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 try: return self.jsend(200,metrics.sample())
                 except (OSError,ValueError,KeyError) as error: return self.jsend(503,{'ok':False,'error':'Не удалось прочитать метрики Linux.'})
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-            params = {'routing': {'action':'routing_read'}, 'xray/health': {'action':'xray_health'}, 'egress': {'action':'egress_read'}, 'integrations': {'action':'integrations'}, 'subscriptions': {'action':'subscriptions_list'}, 'update/check': {'action':'update_check'}, 'update/status': {'action':'update_status'}, 'certificates': {'action': 'certificates'}, 'telemt': {'action': 'telemt_read'}, 'status': {'action': 'status'}, 'xray': {'action': 'xray_read'}, 'site': {'action': 'site_read'}, 'logs': {'action': 'logs', 'name': query.get('service', ['xray'])[0]}}
+            params = {'profiles': {'action':'profiles_list'}, 'routing': {'action':'routing_read'}, 'xray/health': {'action':'xray_health'}, 'egress': {'action':'egress_read'}, 'integrations': {'action':'integrations'}, 'subscriptions': {'action':'subscriptions_list'}, 'update/check': {'action':'update_check'}, 'update/status': {'action':'update_status'}, 'certificates': {'action': 'certificates'}, 'telemt': {'action': 'telemt_read'}, 'status': {'action': 'status'}, 'xray': {'action': 'xray_read'}, 'site': {'action': 'site_read'}, 'logs': {'action': 'logs', 'name': query.get('service', ['xray'])[0]}}
             if route not in params: return self.jsend(404, {'ok': False, 'error': 'Адрес не найден.'})
             try: result = ask_agent(params[route])
             except AgentError as error: return self.jsend(503, {'ok': False, 'error': str(error)})
@@ -360,10 +378,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.jsend(503, {'ok': False, 'error': 'Для QR-кодов установите python3-qrcode на VPS.'})
             except qrcode.exceptions.DataOverflowError:
                 return self.jsend(400, {'ok': False, 'error': 'Ссылка слишком длинная для QR.'})
-        paths = {'routing/validate': 'routing_validate', 'routing/apply': 'routing_apply', 'integrations/start': 'integrations_start', 'egress/apply': 'egress_apply', 'subscription/save': 'subscription_save', 'update/start': 'update_start', 'certificate/prepare': 'certificate_prepare', 'reality/generate': 'reality_generate', 'reality/scan': 'reality_scan', 'reality/keypair': 'reality_keypair', 'reality/public': 'reality_public', 'telemt/apply': 'telemt_apply', 'xray/validate': 'xray_validate', 'xray/apply': 'xray_apply', 'site/save': 'site_write', 'nginx/test': 'nginx_test', 'service': 'service'}
+        paths = {'profiles/save': 'profiles_save', 'routing/validate': 'routing_validate', 'routing/apply': 'routing_apply', 'integrations/start': 'integrations_start', 'egress/apply': 'egress_apply', 'subscription/save': 'subscription_save', 'update/start': 'update_start', 'certificate/prepare': 'certificate_prepare', 'reality/generate': 'reality_generate', 'reality/scan': 'reality_scan', 'reality/keypair': 'reality_keypair', 'reality/public': 'reality_public', 'telemt/apply': 'telemt_apply', 'xray/validate': 'xray_validate', 'xray/apply': 'xray_apply', 'site/save': 'site_write', 'nginx/test': 'nginx_test', 'service': 'service'}
         action = paths.get(suffix[4:])
         if not action: return self.jsend(404, {'ok': False, 'error': 'Операция не найдена.'})
         payload = {'action': action}
+        if action == 'profiles_save':
+            for key in ('operation','id','name','default','rules'):
+                if key in request: payload[key]=request[key]
         if action in ('routing_validate','routing_apply'):
             for key in ('revision','rules','domainStrategy'):
                 if key in request: payload[key]=request[key]
@@ -371,7 +392,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             for key in ('revision','servers','dnsTags','psiphonTags','replaceDns'):
                 if key in request: payload[key]=request[key]
         if action == 'subscription_save':
-            for key in ('operation','id','name','path','tags','enabled','trafficGb','expires','hwidLimit','ipLimit'):
+            for key in ('operation','id','name','path','tags','enabled','trafficGb','expires','hwidLimit','ipLimit','routeProfile','routeOverrides'):
                 if key in request: payload[key]=request[key]
         if action == 'update_start': payload['sha']=request.get('sha')
         if action == 'reality_public': payload['privateKey'] = request.get('privateKey')
@@ -396,5 +417,5 @@ if __name__ == '__main__':
     if not BASE.startswith('/') or not BASE.endswith('/') or BASE.count('/') < 3:
         raise SystemExit('MOLLRAY_PANEL_PATH неверный.')
     with Threaded(('127.0.0.1', PORT), Handler) as httpd:
-        print('MollRay UI listening on 127.0.0.1:' + str(PORT), flush=True)
+        print('mollray UI listening on 127.0.0.1:' + str(PORT), flush=True)
         httpd.serve_forever()
