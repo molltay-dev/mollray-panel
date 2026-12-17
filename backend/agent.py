@@ -28,6 +28,8 @@ import subscriptions
 import updater
 import provision
 import egress
+import protocols
+import native_vpn
 
 SOCKET = pathlib.Path('/run/mollray/agent.sock')
 XRAY_CONFIG = pathlib.Path('/usr/local/etc/xray/config.json')
@@ -459,6 +461,8 @@ def prepare_certificate(name, install_hook=True):
     return {'ok': True, 'certificateFile': str(destination / 'fullchain.pem'), 'keyFile': str(destination / 'privkey.pem'), 'message': 'Сертификат скопирован с закрытыми правами для Xray. Обновление Certbot подключено.'}
 
 def renew_certificates():
+    try: native_vpn.renew_trust()
+    except (OSError,ValueError) as error: print('TrustTunnel certificate renewal failed:',str(error),flush=True)
     if not XRAY_TLS.is_dir():
         return
     renewed = os.environ.get('RENEWED_LINEAGE')
@@ -719,6 +723,20 @@ def egress_action(request):
         new=egress.apply(config,request,integration['psiphon'])
         return apply_xray(json.dumps(new,ensure_ascii=False,indent=2),request['revision'])
 
+def workspace_action(request):
+    with LOCK:
+        raw=XRAY_CONFIG.read_bytes()
+        config=json.loads(raw)
+        revision=hashlib.sha256(raw).hexdigest()
+        if request['action']=='workspace_read':
+            return {'ok':True,'revision':revision,**egress.workspace_read(config)}
+        if request.get('revision')!=revision: raise ActionError('Конфигурация изменилась. Обновите страницу.')
+        candidate=egress.workspace_apply(config,request)
+        content=json.dumps(candidate,ensure_ascii=False,indent=2)
+        if request['action']=='workspace_validate': return validate_xray(content)
+        if candidate==config: return {'ok':True,'revision':revision,'message':'Без изменений.'}
+        return apply_xray(content,revision)
+
 def routing_action(request):
     with LOCK:
         raw=XRAY_CONFIG.read_bytes()
@@ -749,7 +767,7 @@ def xray_health():
             if not isinstance(item,dict): continue
             port=item.get('port')
             net=(item.get('streamSettings') or {}).get('network','tcp')
-            transport='udp' if net in ('kcp','mkcp') else 'tcp'
+            transport='udp' if net in ('kcp','mkcp') or item.get('protocol')=='wireguard' else 'tcp'
             proto=item.get('protocol','')
             if type(port) is not int:
                 result='Нестандартный порт: нужна ручная проверка'
@@ -765,14 +783,43 @@ def xray_health():
             rows.append({'tag':item.get('tag','—'),'protocol':proto,'port':port,'result':result})
         return {'ok':True,'state':state,'inbounds':rows}
  
+def vpn_action(request):
+    with LOCK:
+        raw=XRAY_CONFIG.read_bytes()
+        config=json.loads(raw)
+        revision=hashlib.sha256(raw).hexdigest()
+        if request['action']=='vpn_read':
+            return {'ok':True,'revision':revision,'xray':protocols.managed(config),'native':native_vpn.status()}
+        host,_=subscriptions.site_settings()
+        kind=request.get('kind')
+        if request.get('operation')=='create' and kind in ('wireguard','outline-compatible','openvpn','amneziawg','trusttunnel'):
+            port=protocols.valid_port(request.get('port'))
+            if any(row.get('port')==port for row in config.get('inbounds',[])):
+                raise ActionError('Порт уже зарезервирован в Xray.')
+            for engine in native_vpn.INSTALLABLE:
+                state=native_vpn.read_state(engine)
+                if state and state.get('port')==port: raise ActionError('Порт уже зарезервирован другим VPN.')
+            if kind in ('wireguard','outline-compatible'):
+                native_vpn.port_available(port,tcp=kind=='outline-compatible')
+        if kind in ('wireguard','outline-compatible'):
+            if request.get('revision')!=revision: raise ActionError('Конфигурация изменилась. Обновите страницу.')
+            candidate,export=protocols.change(config,request,host)
+            if candidate!=config:
+                result=apply_xray(json.dumps(candidate,ensure_ascii=False,indent=2),revision)
+            else: result={'ok':True,'revision':revision}
+            return {**result,'export':export}
+        return native_vpn.action(request,host,certificate_names()['certificates'] if kind=='trusttunnel' and request.get('operation')=='create' else [])
+
 def dispatch(request):
     if not isinstance(request, dict):
         raise ActionError('Некорректный запрос.')
     action = request.get('action')
     if action == 'status': return status()
+    if action in ('vpn_read','vpn_action'): return vpn_action(request)
     if action == 'integrations': return integration_status()
     if action == 'integrations_start': return provision.start()
     if action in ('egress_read','egress_apply'): return egress_action(request)
+    if action in ('workspace_read','workspace_validate','workspace_apply'): return workspace_action(request)
     if action in ('routing_read','routing_validate','routing_apply'): return routing_action(request)
     if action == 'profiles_list': return {'ok':True,'profiles':subscriptions.list_profiles()}
     if action == 'profiles_save':

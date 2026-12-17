@@ -269,3 +269,82 @@ class XrayCoreMatrixTests(unittest.TestCase):
                 except subprocess.TimeoutExpired: process.kill();process.wait()
                 httpd.shutdown()
                 worker.join(timeout=2)
+
+
+    def test_wireguard_and_outline_compatible_real_local_transfer(self):
+        import protocols
+        import configparser
+        import http.server
+        import socket
+        import threading
+        import time
+
+        def free_port(kind):
+            with socket.socket(socket.AF_INET,kind) as sock:
+                sock.bind(('127.0.0.1',0))
+                return sock.getsockname()[1]
+        class Target(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                payload=b'local-protocol-test'
+                self.send_response(200)
+                self.send_header('Content-Length',str(len(payload)))
+                self.end_headers();self.wfile.write(payload)
+            def log_message(self,*args): pass
+        with http.server.HTTPServer(('127.0.0.1',0),Target) as httpd:
+            thread=threading.Thread(target=httpd.serve_forever,daemon=True);thread.start()
+            try:
+                for kind in ('wireguard','outline-compatible'):
+                    with self.subTest(kind=kind):
+                        port=free_port(socket.SOCK_DGRAM if kind=='wireguard' else socket.SOCK_STREAM)
+                        socks=free_port(socket.SOCK_STREAM)
+                        while socks==port: socks=free_port(socket.SOCK_STREAM)
+                        cfg={'outbounds':[{'tag':'direct','protocol':'freedom','settings':{
+                            'redirect':'127.0.0.1:'+str(httpd.server_port),
+                            'finalRules':[{'action':'allow','ip':['127.0.0.1/32'],'port':httpd.server_port}]}}]}
+                        server,export=protocols.change(cfg,{'operation':'create','kind':kind,'name':'test','port':port},'127.0.0.1')
+                        server['inbounds'][0]['listen']='127.0.0.1'
+                        if kind=='wireguard':
+                            ini=configparser.ConfigParser();ini.read_string(export['content'])
+                            client_out={'protocol':'wireguard','settings':{'secretKey':ini['Interface']['PrivateKey'],
+                                'address':ini['Interface']['Address'].split(', '),'noKernelTun':True,
+                                'peers':[{'publicKey':ini['Peer']['PublicKey'],'preSharedKey':ini['Peer']['PresharedKey'],
+                                    'endpoint':ini['Peer']['Endpoint'],'allowedIPs':['0.0.0.0/0','::/0']}]}}
+                        else:
+                            peer=server['inbounds'][0]['settings']['clients'][0]
+                            client_out={'protocol':'shadowsocks','settings':{'servers':[{'address':'127.0.0.1','port':port,
+                                        'method':peer['method'],'password':peer['password']}]}}
+                        client={'inbounds':[{'port':socks,'listen':'127.0.0.1','protocol':'socks'}],'outbounds':[client_out]}
+                        processes=[]
+                        try:
+                            for role,cfg in [('server',server),('client',client)]:
+                                path=self.root/(kind+'-'+role+'.json');path.write_text(json.dumps(cfg))
+                                check=subprocess.run([XRAY,'run','-test','-config',str(path)],capture_output=True,text=True,timeout=15)
+                                self.assertEqual(check.returncode,0,check.stdout+check.stderr)
+                                processes.append(subprocess.Popen([XRAY,'run','-config',str(path)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL))
+                            for _ in range(50):
+                                if any(p.poll() is not None for p in processes):self.fail('Xray exited')
+                                try:
+                                    with socket.create_connection(('127.0.0.1',socks),timeout=.2):pass
+                                    break
+                                except OSError:time.sleep(.1)
+                            result=subprocess.run(['curl','-fsS','--noproxy','','--max-time','12','--proxy',f'socks5h://127.0.0.1:{socks}','http://192.0.2.1:80/'],capture_output=True,timeout=15)
+                            self.assertEqual(result.returncode,0,result.stderr.decode())
+                            self.assertEqual(result.stdout,b'local-protocol-test')
+                        finally:
+                            for p in processes:
+                                p.terminate()
+                                try:p.wait(timeout=5)
+                                except subprocess.TimeoutExpired:p.kill();p.wait()
+            finally:
+                httpd.shutdown();thread.join(timeout=2)
+
+    def test_extended_routing_balancer_accepted_by_core(self):
+        import egress
+        cfg={'inbounds':[{'tag':'a','listen':'127.0.0.1','port':28081,'protocol':'socks'}],
+             'outbounds':[{'tag':'direct','protocol':'freedom'},{'tag':'exit','protocol':'blackhole'}],
+             'routing':{'balancers':[{'tag':'pool','selector':['exit'],'strategy':{'type':'random'}}]}}
+        result=egress.routing_apply(cfg,{'rules':[{'balancerTag':'pool','comment':'Example','sourceIP':['127.0.0.1'],
+                   'sourcePort':'1024-65535','protocol':['http'],'inboundTag':['a']}]})
+        path=self.root/'advanced-rule.json';path.write_text(json.dumps(result))
+        checked=subprocess.run([XRAY,'run','-test','-config',str(path)],capture_output=True,text=True,timeout=15)
+        self.assertEqual(checked.returncode,0,checked.stdout+checked.stderr)

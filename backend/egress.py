@@ -143,7 +143,7 @@ def routing_read(config,psiphon=None):
     targets=routing_targets(config)
     if not any(t['tag']==PSIPHON_TAG for t in targets) and psiphon_ready(psiphon):
         targets.append({'tag':PSIPHON_TAG,'protocol':'socks'})
-    return {'inbounds':tags(config),'targets':targets,'rules':managed,
+    return {'inbounds':tags(config),'targets':targets,'rules':managed,'balancers':balancer_tags(config),
             'manual':custom,'dnsRule':any(r.get('ruleTag')==PREFIX+'dns-rule' for r in rules),
             'psiphonFallback':any(r.get('ruleTag')==PREFIX+'psiphon-rule' for r in rules),
             'default':{'tag':out[0].get('tag','') if out else '', 'protocol':out[0].get('protocol','?') if out else 'freedom'},
@@ -220,7 +220,7 @@ def routing_apply(config,request,psiphon=None):
             raise ValueError('Конфликт зарезервированного outbound: '+tag)
     manual=[r for r in old_rules if not is_split(r)]
     # Unknown fields on a reserved rule indicate a manual modification.
-    fields={'type','ruleTag','outboundTag','domain','ip','port','network','inboundTag'}
+    fields={'type','ruleTag','outboundTag','balancerTag','domain','ip','port','network','inboundTag','sourceIP','sourcePort','user','protocol','comment'}
     if any(is_split(r) and (set(r)-fields) for r in old_rules):
         raise ValueError('Управляемое правило изменено через JSON; исправьте его там.')
     allowed_in=tags(cfg)
@@ -230,16 +230,24 @@ def routing_apply(config,request,psiphon=None):
     for i,row in enumerate(rows,1):
         try:
             if not isinstance(row,dict) or set(row)-fields: raise ValueError('Неизвестные поля.')
-            target=row.get('outboundTag')
-            if not isinstance(target,str) or target not in allowed_out: raise ValueError('Выберите существующий исходящий маршрут.')
-            rule={'type':'field','ruleTag':SPLIT_PREFIX+str(i),'outboundTag':target}
+            target=row.get('outboundTag');balancer=row.get('balancerTag')
+            if bool(target)==bool(balancer): raise ValueError('Выберите один outbound или balancer.')
+            if target and (not isinstance(target,str) or target not in allowed_out): raise ValueError('Выберите существующий исходящий маршрут.')
+            if balancer and (not isinstance(balancer,str) or balancer not in balancer_tags(cfg)): raise ValueError('Балансировщик не найден.')
+            rule={'type':'field','ruleTag':SPLIT_PREFIX+str(i),**({'outboundTag':target} if target else {'balancerTag':balancer})}
             domains=domain_list(row.get('domain',[]))
             ips=ip_list(row.get('ip',[]))
             ports=port_list(row.get('port',''))
             network=row.get('network','')
             inbound=selection(row.get('inboundTag',[]),allowed_in)
             if network not in ('','tcp','udp','tcp,udp'): raise ValueError('Сеть: TCP, UDP или обе.')
-            if not (domains or ips or ports or network or inbound): raise ValueError('Нужно хотя бы одно условие; маршрут по умолчанию не меняется.')
+            source=ip_list(row.get('sourceIP',[]));source_port=port_list(row.get('sourcePort',''))
+            users=string_list(row.get('user',[]),'Email / пользователь')
+            proto=string_list(row.get('protocol',[]),'Протокол')
+            if any(p not in ('http','tls','quic','bittorrent') for p in proto): raise ValueError('Неизвестный протокол sniffing.')
+            comment=row.get('comment','')
+            if not isinstance(comment,str) or len(comment)>100 or any(ord(c)<32 for c in comment): raise ValueError('Некорректное описание правила.')
+            if not (domains or ips or ports or network or inbound or source or source_port or users or proto): raise ValueError('Нужно хотя бы одно условие; маршрут по умолчанию не меняется.')
             if target==PSIPHON_TAG:
                 if network not in ('','tcp'): raise ValueError('Psiphon поддерживает только TCP; задайте отдельное правило UDP.')
                 network='tcp'
@@ -248,8 +256,14 @@ def routing_apply(config,request,psiphon=None):
             if ports: rule['port']=ports
             if network: rule['network']=network
             if inbound: rule['inboundTag']=inbound
+            if source: rule['sourceIP']=source
+            if source_port: rule['sourcePort']=source_port
+            if users: rule['user']=users
+            if proto: rule['protocol']=proto
+            if comment: rule['comment']=comment
             if len(rule)==3: raise ValueError('Нужно хотя бы одно условие; маршрут по умолчанию не меняется.')
-            added.append(rule);used.add(target)
+            added.append(rule)
+            if target: used.add(target)
         except ValueError as error: raise ValueError(f'Правило {i}: {error}') from error
     for rule in manual:
         if rule.get('outboundTag') in SPLIT_OUT: used.add(rule['outboundTag'])
@@ -270,4 +284,72 @@ def routing_apply(config,request,psiphon=None):
         if strategy not in STRATEGIES: raise ValueError('Некорректная domainStrategy.')
         routing['domainStrategy']=strategy
     routing['rules']=ordered_rules(manual+added)
+    return cfg
+
+
+def balancer_tags(config):
+    rows=(config.get('routing') or {}).get('balancers') or []
+    names=[r.get('tag') for r in rows if isinstance(r,dict)]
+    return [x for x in names if isinstance(x,str) and x and names.count(x)==1]
+
+def workspace_read(config):
+    routing=config.get('routing') or {}
+    return {'outbounds':copy.deepcopy(config.get('outbounds') or []),
+            'balancers':copy.deepcopy(routing.get('balancers') or []),
+            'routing':copy.deepcopy(routing),
+            'observatory':copy.deepcopy(config.get('observatory')),
+            'burstObservatory':copy.deepcopy(config.get('burstObservatory'))}
+
+def workspace_apply(config,request):
+    """Edit a specific Xray section without touching inbounds or secrets elsewhere.
+    The first/default outbound may only change through the explicit full JSON editor.
+    """
+    cfg=copy.deepcopy(config)
+    section=request.get('section');rows=request.get('items')
+    if section not in ('outbounds','balancers','routing'): raise ValueError('Неизвестный раздел.')
+    if section=='routing':
+        if not isinstance(rows,dict): raise ValueError('Routing должен быть JSON-объектом.')
+        # Advanced routing editor may edit rules; the protected generated API /
+        # DNS/Psiphon rows are owned by their respective panels.
+        old=cfg.get('routing') or {}
+        old_protected=[x for x in old.get('rules',[]) if x.get('ruleTag') in RULES]
+        new_protected=[x for x in rows.get('rules',[]) if isinstance(x,dict) and x.get('ruleTag') in RULES]
+        if old_protected!=new_protected: raise ValueError('DNS/Psiphon правила меняются в своих разделах.')
+        cfg['routing']=copy.deepcopy(rows)
+    else:
+        if not isinstance(rows,list) or len(rows)>100 or any(not isinstance(x,dict) for x in rows): raise ValueError('Ожидается массив до 100 объектов.')
+        if section=='outbounds':
+            if not rows: raise ValueError('Оставьте исходящий маршрут по умолчанию.')
+            old=cfg.get('outbounds') or []
+            if old and rows[0]!=old[0]: raise ValueError('Первый outbound — маршрут по умолчанию. Измените его через полный JSON.')
+            protected=set(SPLIT_OUT)|{DNS_TAG,PSIPHON_TAG,BLOCK_TAG}
+            old_protected=[x for x in old if x.get('tag') in protected]
+            new_protected=[x for x in rows if x.get('tag') in protected]
+            if old_protected!=new_protected: raise ValueError('Управляемые outbounds меняются в соответствующих разделах.')
+            cfg['outbounds']=copy.deepcopy(rows)
+        else:
+            cfg.setdefault('routing',{})['balancers']=copy.deepcopy(rows)
+    out=cfg.get('outbounds') or []
+    balancers=(cfg.get('routing') or {}).get('balancers') or []
+    if not isinstance(out,list) or not isinstance(balancers,list) or any(not isinstance(x,dict) for x in out+balancers):
+        raise ValueError('Некорректные списки исходящих маршрутов.')
+    def unique_tags(items,allow_empty=False):
+        names=[x.get('tag','') for x in items]
+        if any(not isinstance(n,str) or len(n)>120 or (not n and not allow_empty) for n in names) or len(set(n for n in names if n))!=sum(bool(n) for n in names):
+            raise ValueError('Теги должны быть уникальными.')
+        return set(names)-{''}
+    out_tags=unique_tags(out,True);bal_tags=unique_tags(balancers)
+    rules=(cfg.get('routing') or {}).get('rules') or []
+    if not isinstance(rules,list) or any(not isinstance(x,dict) for x in rules): raise ValueError('Некорректные правила.')
+    # Existing API may use an implicit API outbound; permit its configured tag.
+    api=(cfg.get('api') or {}).get('tag')
+    for rule in rules:
+        target=rule.get('outboundTag');bal=rule.get('balancerTag')
+        if target and target not in out_tags and target!=api: raise ValueError('Правило ссылается на отсутствующий outbound: '+str(target))
+        if bal and bal not in bal_tags: raise ValueError('Правило ссылается на отсутствующий balancer: '+str(bal))
+    for row in balancers:
+        if row.get('fallbackTag') and row['fallbackTag'] not in out_tags: raise ValueError('Нет fallback outbound.')
+        selectors=row.get('selector') or []
+        if not isinstance(selectors,list) or not selectors or any(not isinstance(x,str) or not x or not any(tag.startswith(x) for tag in out_tags) for x in selectors):
+            raise ValueError('Каждый selector должен выбирать существующий outbound.')
     return cfg

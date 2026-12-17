@@ -465,3 +465,34 @@ test('personal routing editor saves a copied preset with explicit redirect actio
  await waitFor(()=>d.querySelector('#alert').textContent==='Готово');
  }finally{dom.window.close()}
 });
+
+
+test('VPN protocol page creates a WireGuard peer and shows one-time export',async()=>{
+ const state={ok:true,revision:'initial',xray:[],native:[]};
+ const {dom,d,button,field,calls}=await setup(config,{'api/vpn':state,'api/vpn/action':{ok:true,export:{filename:'alice.conf',content:'[Interface]\nPrivateKey = synthetic-test-key',once:true}}});
+ try{
+ button('VPN-протоколы').click();await waitFor(()=>button('Создать экземпляр'));
+ field('Имя клиента').value='alice';field('Порт').value='51820';
+ button('Создать экземпляр').click();
+ const call=await waitFor(()=>calls.find(c=>c.url==='api/vpn/action'));
+ assert.deepEqual(JSON.parse(call.options.body),{kind:'wireguard',operation:'create',revision:'initial',name:'alice',port:51820});
+ await waitFor(()=>button('Скачать конфиг'));
+ assert.match(d.querySelector('#view').textContent,/приватный ключ не хранится/);
+ assert.equal(d.querySelector('textarea.editor').value,'[Interface]\nPrivateKey = synthetic-test-key');
+ }finally{dom.window.close()}
+});
+test('routing workspace adds outbound and validates section without editing inbounds',async()=>{
+ const data={ok:true,revision:'test-revision',outbounds:[{tag:'direct',protocol:'freedom'}],balancers:[],routing:{rules:[]}};
+ const {dom,d,button,calls}=await setup(config,{'api/routing':{ok:true,inbounds:[],rules:[],targets:[]},'api/routing/workspace':data,'api/routing/workspace/validate':{ok:true}},'Маршрутизация');
+ try{
+ await waitFor(()=>button('Outbounds'));button('Outbounds').click();await waitFor(()=>button('+ Outbound'));
+ button('+ Outbound').click();
+ d.querySelector('textarea.editor').value=JSON.stringify({tag:'second',protocol:'blackhole'});
+ button('Готово').click();
+ button('Проверить секцию').click();
+ const call=await waitFor(()=>calls.find(c=>c.url==='api/routing/workspace/validate'));
+ assert.deepEqual(JSON.parse(call.options.body),{section:'outbounds',items:[{tag:'direct',protocol:'freedom'},{tag:'second',protocol:'blackhole'}],revision:'test-revision'});
+ assert.equal(calls.some(c=>c.url==='api/xray/apply'),false);
+ await waitFor(()=>d.querySelector('#alert').textContent==='Готово');
+ }finally{dom.window.close()}
+});

@@ -12,6 +12,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install test dependencies
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends openvpn
           python3 -m pip install qrcode==8.2 cryptography==46.0.3
           npm install --no-save --ignore-scripts jsdom@26.1.0
       - name: Download pinned Xray integration binary
@@ -31,6 +33,16 @@ jobs:
           test -n "$BIN"
           chmod +x "$BIN"
           echo "MOLLRAY_TEST_TELEMT=$BIN" >> "$GITHUB_ENV"
+      - name: Download pinned TrustTunnel integration binary
+        run: |
+          curl -fsSL --retry 3 https://github.com/TrustTunnel/TrustTunnel/releases/download/v1.3.1/trusttunnel-v1.3.1-linux-x86_64.tar.gz -o "$RUNNER_TEMP/trusttunnel.tar.gz"
+          echo "29fd330eafab37eb8ab668dcbd57aa8f99b46e26b268e5dc9b416a483fadca97  $RUNNER_TEMP/trusttunnel.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/trusttunnel"
+          tar -xzf "$RUNNER_TEMP/trusttunnel.tar.gz" -C "$RUNNER_TEMP/trusttunnel"
+          BIN=$(find "$RUNNER_TEMP/trusttunnel" -type f -name trusttunnel_endpoint -print -quit)
+          test -n "$BIN"
+          chmod +x "$BIN"
+          echo "MOLLRAY_TEST_TRUST=$BIN" >> "$GITHUB_ENV"
       - name: Test Python backend
         run: |
           python3 -m compileall -q backend
