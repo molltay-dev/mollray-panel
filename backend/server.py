@@ -3,6 +3,7 @@
 import base64
 import io
 import hashlib
+import html
 import hmac
 import http.cookies
 import http.server
@@ -32,7 +33,48 @@ AGENT_SOCKET = '/run/mollray/agent.sock'
 SESSIONS = {}
 ATTEMPTS = {}
 ACCESS_LOCK = threading.Lock()
-LOGIN_HTML = '''<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MollRay — вход</title><style>body{font:16px system-ui;background:#0b1019;color:#e8eef8;display:grid;place-items:center;min-height:100vh;margin:0}form{background:#131c2a;padding:36px;border:1px solid #253247;border-radius:16px;width:min(420px,90vw);display:grid;gap:14px}h1{color:#70e1c0}input,button{padding:13px;border-radius:8px;font:inherit}input{background:#0b1019;color:#e8eef8;border:1px solid #253247}button{background:#70e1c0;color:#09241e;border:0;font-weight:700;cursor:pointer}.error{color:#ff9d9d}</style></head><body><form method="post"><h1>◈ MollRay</h1><p>Панель разработчика</p><input name="login" placeholder="Логин" autocomplete="username" required><input name="password" placeholder="Пароль" type="password" autocomplete="current-password" required><button type="submit">Войти</button><p class="error">{error}</p></form></body></html>'''
+LOGIN_HTML = '''<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MollRay — Вход</title>
+  <link rel="stylesheet" href="{base}style.css">
+</head>
+<body class="login-page">
+  <header class="login-header">
+    <div class="brand">◈ MollRay <small>DEVELOPER</small></div>
+    <span class="login-header-caption">Панель управления</span>
+  </header>
+  <main class="login-main">
+    <section class="box login-card" aria-labelledby="login-title">
+      <div class="login-card-heading">
+        <h1 id="login-title">Вход в панель</h1>
+        <p class="muted">Введите логин и пароль администратора.</p>
+      </div>
+      {error}
+      <form method="post" action="{base}" class="login-form">
+        <label class="field" for="login">
+          <span>Логин</span>
+          <input id="login" name="login" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required>
+        </label>
+        <label class="field" for="password">
+          <span>Пароль</span>
+          <input id="password" name="password" type="password" autocomplete="current-password" required>
+        </label>
+        <button type="submit" class="primary">Войти</button>
+      </form>
+    </section>
+    <p class="login-footer muted">MollRay · Developer</p>
+  </main>
+</body>
+</html>'''
+
+def login_page(error=''):
+    # No reflected credentials or request URL in the document.
+    message = '<p class="alert error login-error" role="alert">'+html.escape(error)+'</p>' if error else ''
+    return LOGIN_HTML.replace('{base}',html.escape(BASE,quote=True)).replace('{error}',message).encode('utf-8')
+
 
 class AgentError(Exception):
     pass
@@ -212,8 +254,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             try: result = ask_agent(params[route])
             except AgentError as error: return self.jsend(503, {'ok': False, 'error': str(error)})
             return self.jsend(200 if result.get('ok') else 400, result)
+        # The shared stylesheet contains only static presentation, no private
+        # data. Keep application JS and every management endpoint authenticated.
         if not session:
-            return self.respond(200, LOGIN_HTML.replace('{error}', '').encode('utf-8'))
+            if suffix == 'style.css':
+                try: data = (ROOT / 'style.css').read_bytes()
+                except OSError: return self.respond(503, b'Frontend not found', 'text/plain; charset=utf-8')
+                return self.respond(200, data, 'text/css; charset=utf-8')
+            if suffix in ('','index.html','logout'):
+                return self.respond(200, login_page())
+            return self.respond(404, b'Not found', 'text/plain; charset=utf-8')
         if suffix == 'logout':
             raw_cookie = http.cookies.SimpleCookie()
             try: raw_cookie.load(self.headers.get('Cookie', ''))
@@ -260,7 +310,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 stamps = [t for t in ATTEMPTS.get(key, []) if t > now - 600]
                 if len(stamps) >= 8:
                     ATTEMPTS[key] = stamps
-                    return self.respond(429, LOGIN_HTML.replace('{error}', 'Слишком много попыток. Повторите позже.').encode('utf-8'))
+                    return self.respond(429, login_page('Слишком много попыток. Повторите позже.'))
                 stamps.append(now)
                 ATTEMPTS[key] = stamps
             try:
@@ -270,10 +320,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 user = fields.get('login', [''])[0]
                 password = fields.get('password', [''])[0]
             except ValueError:
-                return self.respond(400, LOGIN_HTML.replace('{error}', 'Некорректный запрос.').encode('utf-8'))
+                return self.respond(400, login_page('Некорректный запрос.'))
             computed = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), SALT, 600_000)
-            if not (hmac.compare_digest(user, LOGIN) and hmac.compare_digest(computed, PASSWORD_KEY)):
-                return self.respond(401, LOGIN_HTML.replace('{error}', 'Неверные данные.').encode('utf-8'))
+            if not (hmac.compare_digest(user.encode('utf-8'), LOGIN.encode('utf-8')) and hmac.compare_digest(computed, PASSWORD_KEY)):
+                return self.respond(401, login_page('Неверные данные.'))
             token = secrets.token_urlsafe(32)
             with ACCESS_LOCK:
                 SESSIONS[token] = {'expires': time.time() + 8 * 3600, 'csrf': secrets.token_urlsafe(32)}
