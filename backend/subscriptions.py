@@ -46,6 +46,8 @@ def new_path():
 def validate_path(path, panel_path=''):
     if not isinstance(path,str) or len(path)>180 or not re.fullmatch(r'/(?:[A-Za-z0-9_-]{1,48}/){0,5}[A-Za-z0-9_-]{10,64}',path):
         raise SubscriptionError('Путь: 1–6 сегментов из букв, цифр, _ и -, последний сегмент 10–64 символа.')
+    if path=='/mollray-web' or path.startswith('/mollray-web/'):
+        raise SubscriptionError('Префикс зарезервирован для WEB Proxy.')
     if panel_path and (path.startswith(panel_path) or panel_path.startswith(path+'/')):
         raise SubscriptionError('Путь пересекается с адресом управления.')
     if (WEB/path.lstrip('/')).exists():
