@@ -188,3 +188,27 @@ class ProvisionTests(unittest.TestCase):
                     process.terminate()
                     try: process.wait(timeout=5)
                     except subprocess.TimeoutExpired: process.kill();process.wait()
+
+
+    def test_https_wait_retries_transient_nginx_failure(self):
+        with patch.object(provision,'web_probe',side_effect=[provision.ProvisionError('HTTP 404'),None]) as probe,patch.object(provision.time,'sleep'):
+            provision.wait_web(18080,DOMAIN,PATH,'a'*32,tls=True)
+            self.assertEqual(probe.call_count,2)
+            self.assertTrue(probe.call_args.kwargs['tls'])
+
+    def test_local_socket_diagnostics_distinguish_tcp_udp_and_other_process(self):
+        agent=load('backend/agent.py','mollray_health')
+        cfg={'inbounds':[{'tag':'udp','protocol':'vless','port':8443,'streamSettings':{'network':'kcp'}},
+                         {'tag':'tcp','protocol':'trojan','port':8443,'streamSettings':{'network':'xhttp'}},
+                         {'tag':'wrong','protocol':'trojan','port':2058},
+                         {'tag':'range','protocol':'vmess','port':'3000-3001'}]}
+        lines='udp UNCONN 0 0 *:8443 *:* users:(("xray",pid=100,fd=4))\ntcp LISTEN 0 4096 *:8443 *:* users:(("xray",pid=100,fd=5))\ntcp LISTEN 0 4096 *:2058 *:* users:(("nginx",pid=101,fd=5))'
+        with tempfile.TemporaryDirectory() as tmp:
+            file=Path(tmp)/'config.json';file.write_text(json.dumps(cfg))
+            with patch.object(agent,'XRAY_CONFIG',file),patch.object(agent,'run',side_effect=[{'ok':True,'message':'active'},{'ok':True,'message':lines}]):
+                data=agent.xray_health()
+        self.assertEqual(data['state'],'active')
+        self.assertEqual(data['inbounds'][0]['result'],'Xray слушает UDP')
+        self.assertEqual(data['inbounds'][1]['result'],'Xray слушает TCP')
+        self.assertIn('не найден',data['inbounds'][2]['result'])
+        self.assertIn('Нестандартный порт',data['inbounds'][3]['result'])
