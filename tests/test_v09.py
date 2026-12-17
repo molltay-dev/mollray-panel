@@ -123,6 +123,10 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(tomllib.loads(hosts)['main_hosts'][0]['hostname'],'vpn.example.org')
         self.assertIn('DynamicUser=yes',unit);self.assertIn('NoNewPrivileges=yes',unit);self.assertIn('LoadCredential=key.pem:',unit)
         with self.assertRaises(ValueError):native.trust_config(Path('/tmp/test'),24443,'vpn.example.org','../invalid')
+    def test_native_subnets_do_not_overwrite_existing_routes(self):
+        with patch.object(native,'cmd',return_value=b'[{"dst":"default"},{"dst":"10.78.0.0/16"}]'):
+            with self.assertRaises(ValueError):native.check_private_subnet('10.78.0.0/24')
+            native.check_private_subnet('10.79.0.0/24')
     def test_outline_never_sends_token_before_pin_validation(self):
         cert=b'fake-der';pin=hashlib.sha256(cert).hexdigest()
         with patch.object(native.http.client,'HTTPSConnection') as connect:
@@ -166,3 +170,44 @@ class WorkspaceTests(unittest.TestCase):
         for rows in [[old['outbounds'][1],old['outbounds'][0]],[old['outbounds'][0]],old['outbounds']+[{'tag':'exit','protocol':'freedom'}]]:
             with self.assertRaises(ValueError):egress.workspace_apply(old,{'section':'outbounds','items':rows})
         with self.assertRaises(ValueError):egress.workspace_apply(old,{'section':'balancers','items':[{'tag':'pool','selector':['missing']}]})
+
+
+@unittest.skipUnless(os.environ.get('MOLLRAY_TEST_TRUST'),'TrustTunnel integration binary not supplied')
+class TrustIntegrationTests(unittest.TestCase):
+    def test_pinned_endpoint_tls_and_official_client_export(self):
+        import socket
+        import ssl
+        import time
+        binary=os.environ['MOLLRAY_TEST_TRUST']
+        with tempfile.TemporaryDirectory() as tmp:
+            directory=Path(tmp)
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+            cert=directory/'cert.pem';key=directory/'key.pem'
+            subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost',
+                '-addext','subjectAltName=DNS:localhost','-keyout',str(key),'-out',str(cert)],check=True,capture_output=True,timeout=10)
+            vpn,hosts,_=native.trust_config(directory,port,'localhost','localhost')
+            vpn=vpn.replace('0.0.0.0:','127.0.0.1:').replace('/run/credentials/'+native.TRUST_UNIT+'/credentials.toml',str(directory/'credentials.toml'))
+            hosts=hosts.replace('/run/credentials/'+native.TRUST_UNIT+'/cert.pem',str(cert)).replace('/run/credentials/'+native.TRUST_UNIT+'/key.pem',str(key))
+            (directory/'vpn.toml').write_text(vpn);(directory/'hosts.toml').write_text(hosts)
+            (directory/'credentials.toml').write_text(native.trust_credentials([{'name':'alice','password':'synthetic-test-password'}]))
+            with (directory/'log').open('wb') as log:
+                process=subprocess.Popen([binary,str(directory/'vpn.toml'),str(directory/'hosts.toml')],cwd=directory,stdout=log,stderr=subprocess.STDOUT)
+                try:
+                    context=ssl.create_default_context(cafile=str(cert));context.set_alpn_protocols(['h2'])
+                    for _ in range(40):
+                        if process.poll() is not None:self.fail((directory/'log').read_text(errors='replace')[-4000:])
+                        try:
+                            with socket.create_connection(('127.0.0.1',port),timeout=.5) as raw:
+                                with context.wrap_socket(raw,server_hostname='localhost') as tls:
+                                    self.assertEqual(tls.selected_alpn_protocol(),'h2')
+                            break
+                        except OSError: time.sleep(.15)
+                    else:self.fail('TrustTunnel TLS listener unavailable')
+                    exported=subprocess.run([binary,str(directory/'vpn.toml'),str(directory/'hosts.toml'),'-c','alice','-a','localhost:'+str(port)],check=True,capture_output=True,timeout=10)
+                    self.assertIn(b'alice',exported.stdout)
+                    self.assertIn(b'synthetic-test-password',exported.stdout)
+                finally:
+                    process.terminate()
+                    try:process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:process.kill();process.wait()
