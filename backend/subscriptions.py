@@ -241,7 +241,7 @@ def build_link(inbound,client,domain,key_lookup):
         query.update(serviceName=grpc.get('serviceName',''),mode='multi' if grpc.get('multiMode') else 'gun')
         if grpc.get('authority'): query['authority']=grpc['authority']
     elif net in ('xhttp','httpupgrade'):
-        opts=stream.get(net+'Settings') or (stream.get('splithttpSettings') if net=='xhttp' else {}) or {}
+        opts=stream.get(net+'Settings') or (stream.get('splitHttpSettings') or stream.get('splithttpSettings') if net=='xhttp' else {}) or {}
         query['path']=opts.get('path','/')
         if opts.get('host'): query['host']=opts['host']
         if net=='xhttp': query['mode']=opts.get('mode','auto')
@@ -265,7 +265,10 @@ def build_link(inbound,client,domain,key_lookup):
              'scy':'auto','net':net,'type':'none','host':query.get('host',''),
              'path':query.get('path',query.get('serviceName','')),'tls':'tls' if sec=='tls' else '',
              'sni':query.get('sni',''),'alpn':query.get('alpn',''),'fp':query.get('fp','')}
-        if net=='grpc':obj['type']=query['mode']
+        if net=='grpc':
+            obj['type']=query['mode']
+            if query.get('authority'): obj['authority']=query['authority']
+        if net=='xhttp': obj['mode']=query.get('mode','auto')
         return 'vmess://'+base64.b64encode(json.dumps(obj,ensure_ascii=False,separators=(',',':')).encode()).decode()
     if proto=='vless':
         query['encryption']='none'
@@ -320,7 +323,9 @@ def client_config_from_link(link):
         net=obj.get('net','tcp')
         q={'type':net,'security':obj.get('tls') or 'none','sni':obj.get('sni',''),
            'alpn':obj.get('alpn',''),'fp':obj.get('fp',''),'host':obj.get('host',''),
-           'path':obj.get('path',''),'serviceName':obj.get('path',''),'mode':obj.get('type','gun')}
+           'path':obj.get('path',''),'serviceName':obj.get('path',''),
+           'mode':obj.get('mode','auto') if net=='xhttp' else obj.get('type','gun'),
+           'authority':obj.get('authority','')}
         settings={'vnext':[{'address':host,'port':port,'users':[{'id':uid,'alterId':0,'security':'auto'}]}]}
     elif proto in ('vless','trojan'):
         host,port=parsed.hostname,parsed.port
