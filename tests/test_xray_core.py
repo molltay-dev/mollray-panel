@@ -116,3 +116,78 @@ class XrayCoreMatrixTests(unittest.TestCase):
                 path.write_text(json.dumps(profile))
                 result=subprocess.run([XRAY,'run','-test','-config',str(path)],capture_output=True,text=True,timeout=15)
                 self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
+
+    def test_private_stats_socket_records_real_tunnel_traffic(self):
+        import http.server
+        import socket
+        import threading
+        import time
+        import subscriptions
+        def free_port():
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1',0))
+                return sock.getsockname()[1]
+        rid='a'*32
+        uid='00000000-0000-4000-8000-000000000001'
+        port=free_port()
+        client_port=free_port()
+        socket_path=str(self.root/'stats.sock')
+        cfg={'log':{'loglevel':'warning'},
+             'inbounds':[{'tag':'test','listen':'127.0.0.1','port':port,'protocol':'vless',
+                        'settings':{'decryption':'none','clients':[{'id':uid,'email':'sub-'+rid}]}}],
+             'outbounds':[{'protocol':'freedom','tag':'direct'}]}
+        client={'log':{'loglevel':'warning'},'inbounds':[{'listen':'127.0.0.1','port':client_port,'protocol':'socks'}],
+                'outbounds':[{'protocol':'vless','settings':{'vnext':[{'address':'127.0.0.1','port':port,
+                    'users':[{'id':uid,'encryption':'none'}]}]}}]}
+        class Target(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                payload=b'local-test-payload'*4096
+                self.send_response(200)
+                self.send_header('Content-Length',str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            def log_message(self,*args): pass
+        with http.server.HTTPServer(('127.0.0.1',0),Target) as httpd:
+            # Xray blocks private destinations by default. Allow this one test-only HTTP endpoint.
+            cfg['outbounds'][0]['settings']={'finalRules':[{'action':'allow','ip':['127.0.0.1/32'],'port':httpd.server_port}]}
+            worker=threading.Thread(target=httpd.serve_forever,daemon=True)
+            worker.start()
+            processes=[]
+            try:
+                with patch.object(self.agent,'STATS_SOCKET',socket_path),patch.object(self.agent.shutil,'which',return_value=XRAY):
+                    self.agent.configure_subscription_stats(cfg,[{'id':rid,'trafficGb':1,'ipLimit':2}])
+                    for name,value in [('stats-server',cfg),('stats-client',client)]:
+                        path=self.root/(name+'.json')
+                        path.write_text(json.dumps(value))
+                        p=subprocess.Popen([XRAY,'run','-config',str(path)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                        processes.append(p)
+                    for attempt in range(40):
+                        if any(p.poll() is not None for p in processes):
+                            self.fail('Xray exited while preparing private stats test')
+                        try:
+                            with socket.create_connection(('127.0.0.1',client_port),timeout=.2): pass
+                            if Path(socket_path).is_socket(): break
+                        except OSError: pass
+                        time.sleep(.1)
+                    self.assertTrue(Path(socket_path).is_socket())
+                    res=subprocess.run(['curl','-fsS','--max-time','10','--noproxy','','--proxy',
+                         f'socks5h://127.0.0.1:{client_port}',f'http://127.0.0.1:{httpd.server_port}/'],
+                         capture_output=True,timeout=12)
+                    self.assertEqual(res.returncode,0,res.stderr.decode())
+                    self.assertGreater(len(res.stdout),10000)
+                    for attempt in range(30):
+                        stats=self.agent.stats_command('statsquery','-pattern','user>>>sub-')
+                        values={r['name']:int(r.get('value',0)) for r in stats.get('stat',[])}
+                        if values.get('user>>>sub-'+rid+'>>>traffic>>>downlink',0)>10000: break
+                        time.sleep(.1)
+                    self.assertGreater(values.get('user>>>sub-'+rid+'>>>traffic>>>downlink',0),10000)
+                    online=self.agent.stats_command('statsonlineiplist','-all')
+                    self.assertIsInstance(online.get('users',[]),list)
+            finally:
+                for p in processes:
+                    p.terminate()
+                    try:p.wait(timeout=5)
+                    except subprocess.TimeoutExpired:p.kill();p.wait()
+                httpd.shutdown()
+                worker.join(timeout=2)

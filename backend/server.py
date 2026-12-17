@@ -16,6 +16,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import urllib.error
 import metrics
 import subscriptions
 
@@ -55,8 +56,8 @@ def ask_agent(payload):
 
 def encrypted_subscription(request):
     record=next((r for r in subscriptions.load() if r['id']==request.get('id')),None)
-    if not record or not record.get('enabled',True) or not record.get('feed'):
-        raise ValueError('Подписка отсутствует или отключена.')
+    if not record:
+        raise ValueError('Подписка отсутствует.')
     if not SITE_DOMAIN or not SITE_DOMAIN.isascii() or any(c in SITE_DOMAIN for c in '/:@?#'):
         raise ValueError('Не настроен публичный домен.')
     url='https://'+SITE_DOMAIN+record['path']
@@ -67,13 +68,33 @@ def encrypted_subscription(request):
     if provider=='incy':
         from incy_link_encoder import encrypt_link
         return {'ok':True,'link':encrypt_link(url,name=record['name'])}
+    if provider=='happ4':
+        # Official, deprecated RSA-4096 format; local fallback, never mislabeled as crypt5.
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+        public=serialization.load_pem_public_key(b"""-----BEGIN PUBLIC KEY-----
+MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAlBetA0wjbaj+h7oJ/d/h
+pNrXvAcuhOdFGEFcfCxSWyLzWk4SAQ05gtaEGZyetTax2uqagi9HT6lapUSUe2S8
+nMLJf5K+LEs9TYrhhBdx/B0BGahA+lPJa7nUwp7WfUmSF4hir+xka5ApHjzkAQn6
+cdG6FKtSPgq1rYRPd1jRf2maEHwiP/e/jqdXLPP0SFBjWTMt/joUDgE7v/IGGB0L
+Q7mGPAlgmxwUHVqP4bJnZ//5sNLxWMjtYHOYjaV+lixNSfhFM3MdBndjpkmgSfmg
+D5uYQYDL29TDk6Eu+xetUEqry8ySPjUbNWdDXCglQWMxDGjaqYXMWgxBA1UKjUBW
+wbgr5yKTJ7mTqhlYEC9D5V/LOnKd6pTSvaMxkHXwk8hBWvUNWAxzAf5JZ7EVE3jt
+0j682+/hnmL/hymUE44yMG1gCcWvSpB3BTlKoMnl4yrTakmdkbASeFRkN3iMRewa
+IenvMhzJh1fq7xwX94otdd5eLB2vRFavrnhOcN2JJAkKTnx9dwQwFpGEkg+8U613
++Tfm/f82l56fFeoFN98dD2mUFLFZoeJ5CG81ZeXrH83niI0joX7rtoAZIPWzq3Y1
+Zb/Zq+kK2hSIhphY172Uvs8X2Qp2ac9UoTPM71tURsA9IvPNvUwSIo/aKlX5KE3I
+VE0tje7twWXL5Gb1sfcXRzsCAwEAAQ==
+-----END PUBLIC KEY-----""")
+        encrypted=public.encrypt(url.encode('utf-8'),padding.PKCS1v15())
+        return {'ok':True,'link':'happ://crypt4/'+base64.b64encode(encrypted).decode('ascii')}
     if provider!='happ' or request.get('consent') is not True:
         raise ValueError('Для Happ нужно подтвердить передачу URL официальному сервису.')
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self,*args,**kwargs):
             return None
     req=urllib.request.Request('https://crypto.happ.su/api-v2.php',
-        data=json.dumps({'url':url}).encode(),headers={'Content-Type':'application/json','User-Agent':'MollRay'},method='POST')
+        data=json.dumps({'url':url}).encode(),headers={'Content-Type':'application/json','Accept':'application/json, text/plain, */*','User-Agent':'MollRay/0.6'},method='POST')
     try:
         # Only the selected public subscription URL is sent; never keys or admin URL.
         with urllib.request.build_opener(NoRedirect()).open(req,timeout=12) as response:
@@ -91,10 +112,13 @@ def encrypted_subscription(request):
             elif isinstance(value,list):
                 for v in value: yield from links(v)
         link=next(links(data),None)
-        if not link: raise ValueError()
+        if not link:
+            raise ValueError('Happ вернул ответ без crypt5. Можно выбрать локальный crypt4.')
         return {'ok':True,'link':link}
-    except (OSError,ValueError,RecursionError) as error:
-        raise ValueError('Сервис Happ не вернул корректную crypt5-ссылку.') from error
+    except urllib.error.HTTPError as error:
+        raise ValueError(f'Happ API: HTTP {error.code}. Можно выбрать локальный crypt4.') from error
+    except (OSError,RecursionError) as error:
+        raise ValueError('Happ API недоступен: '+type(error).__name__+'. Можно выбрать локальный crypt4.') from error
 
 def get_session(cookie_header):
     cookie = http.cookies.SimpleCookie()
@@ -142,8 +166,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.respond(503,b'Unavailable','text/plain; charset=utf-8')
         if not record: return self.respond(404,b'Not found','text/plain; charset=utf-8')
         title='base64:'+base64.b64encode(record['name'].encode()).decode()
-        headers={'profile-title':title,'profile-update-interval':'12','subscription-userinfo':'0'}
-        if urllib.parse.parse_qs(parsed.query).get('format')==['json']:
+        headers={'profile-title':title,'profile-update-interval':'12','subscription-userinfo':subscriptions.usage_header(record)}
+        json_format=urllib.parse.parse_qs(parsed.query).get('format')==['json']
+        reason=subscriptions.limit_reason(record)
+        if record.get('hwidLimit',0):
+            headers['subscription-always-hwid-enable']='true'
+            if not reason:
+                try:
+                    access=ask_agent({'action':'subscription_access','path':path,'hwid':self.headers.get('X-HWID',''),
+                                      'head':self.command=='HEAD'})
+                    if not access.get('ok'): raise AgentError('Device enrollment unavailable')
+                    reason=access.get('reason')
+                except AgentError:
+                    return self.respond(503,b'Unavailable','text/plain; charset=utf-8')
+            if reason=='Превышен лимит HWID':
+                headers['x-hwid-max-devices-reached']='true'
+        if reason:
+            body=subscriptions.warning_feed(reason,json_format)
+            kind='application/json; charset=utf-8' if json_format else 'text/plain; charset=utf-8'
+            return self.respond(200,body,kind,headers)
+        if json_format:
             try: body=subscriptions.json_feed(record)
             except (ValueError,TypeError,KeyError,UnicodeError):
                 return self.respond(503,b'JSON subscription unavailable','text/plain; charset=utf-8')
@@ -165,7 +207,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 try: return self.jsend(200,metrics.sample())
                 except (OSError,ValueError,KeyError) as error: return self.jsend(503,{'ok':False,'error':'Не удалось прочитать метрики Linux.'})
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-            params = {'subscriptions': {'action':'subscriptions_list'}, 'update/check': {'action':'update_check'}, 'update/status': {'action':'update_status'}, 'certificates': {'action': 'certificates'}, 'telemt': {'action': 'telemt_read'}, 'status': {'action': 'status'}, 'xray': {'action': 'xray_read'}, 'site': {'action': 'site_read'}, 'logs': {'action': 'logs', 'name': query.get('service', ['xray'])[0]}}
+            params = {'integrations': {'action':'integrations'}, 'subscriptions': {'action':'subscriptions_list'}, 'update/check': {'action':'update_check'}, 'update/status': {'action':'update_status'}, 'certificates': {'action': 'certificates'}, 'telemt': {'action': 'telemt_read'}, 'status': {'action': 'status'}, 'xray': {'action': 'xray_read'}, 'site': {'action': 'site_read'}, 'logs': {'action': 'logs', 'name': query.get('service', ['xray'])[0]}}
             if route not in params: return self.jsend(404, {'ok': False, 'error': 'Адрес не найден.'})
             try: result = ask_agent(params[route])
             except AgentError as error: return self.jsend(503, {'ok': False, 'error': str(error)})
@@ -273,7 +315,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not action: return self.jsend(404, {'ok': False, 'error': 'Операция не найдена.'})
         payload = {'action': action}
         if action == 'subscription_save':
-            for key in ('operation','id','name','path','tags','enabled'):
+            for key in ('operation','id','name','path','tags','enabled','trafficGb','expires','hwidLimit','ipLimit'):
                 if key in request: payload[key]=request[key]
         if action == 'update_start': payload['sha']=request.get('sha')
         if action == 'reality_public': payload['privateKey'] = request.get('privateKey')

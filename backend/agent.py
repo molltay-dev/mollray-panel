@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Privileged local agent. Only allowlisted operations over a group-owned Unix socket."""
 import json
+import base64
 import hashlib
 import time
 import re
@@ -14,6 +15,7 @@ import concurrent.futures
 import os
 import pathlib
 import grp
+import pwd
 import sys
 import shutil
 import socketserver
@@ -96,16 +98,160 @@ def make_backup(path, key):
         old.unlink(missing_ok=True)
     return str(target) if path.exists() else None
 
-def apply_xray(config, revision=None, subscription_records=None):
-    tested = validate_xray(config)
-    if not tested['ok']:
-        raise ActionError('Xray отклонил конфигурацию: ' + tested['message'])
+STATS_DIR = pathlib.Path('/var/lib/mollray-xray-stats')
+STATS_SOCKET = str(STATS_DIR / 'stats.sock')
+STATS_TAG = 'mollray-private-stats'
+STATS_INTERVAL = 15
+
+def needs_stats(records):
+    return any(r.get('trafficGb',0) or r.get('ipLimit',0) for r in records)
+
+def configure_subscription_stats(config,records):
+    """Only add a private stats API; never expose or replace a custom API."""
+    if not needs_stats(records):
+        return
+    managed={'tag':STATS_TAG,'listen':STATS_SOCKET,'services':['StatsService']}
+    existing=config.get('api')
+    if existing is not None and existing!=managed:
+        raise ActionError('В Xray уже настроен собственный API. Для лимитов нужен приватный StatsService MollRay; существующий API не перезаписывается.')
+    if any(i.get('tag')==STATS_TAG for i in config.get('inbounds',[])+config.get('outbounds',[])):
+        raise ActionError('Тег приватной статистики уже занят.')
+    config['api']=managed
+    config.setdefault('stats',{})
+    levels=config.setdefault('policy',{}).setdefault('levels',{})
+    active_ids={r['id'] for r in records}
+    for inbound in config.get('inbounds',[]):
+        settings=inbound.get('settings') or {}
+        for client in settings.get(subscriptions.client_key(inbound),[]):
+            if not isinstance(client,dict): continue
+            email=client.get('email','')
+            if not isinstance(email,str) or not email.startswith('sub-') or email[4:] not in active_ids:
+                continue
+            level=str(client.get('level',0))
+            policy=levels.setdefault(level,{})
+            policy.update(statsUserUplink=True,statsUserDownlink=True,statsUserOnline=True)
+
+def prepare_stats_directory():
+    account=run('systemctl','show','--property=User','--value','xray',timeout=5,check=True)['message'].strip() or 'root'
+    try: identity=pwd.getpwnam(account)
+    except KeyError as error: raise ActionError('Не найден системный пользователь Xray.') from error
+    if STATS_DIR.is_symlink(): raise ActionError('Недопустимый каталог статистики.')
+    STATS_DIR.mkdir(mode=0o700,parents=True,exist_ok=True)
+    os.chown(STATS_DIR,identity.pw_uid,identity.pw_gid)
+    os.chmod(STATS_DIR,0o700)
+
+def stats_command(*args):
+    binary=shutil.which('xray') or '/usr/local/bin/xray'
+    result=subprocess.run([binary,'api',*args,'--server=unix:'+STATS_SOCKET,'--timeout=3'],
+                          capture_output=True,text=True,timeout=6)
+    if result.returncode or len(result.stdout)>4_000_000:
+        raise ActionError('Xray StatsService недоступен.')
+    data=json.loads(result.stdout)
+    if not isinstance(data,dict): raise ActionError('Некорректный ответ StatsService.')
+    return data
+
+def sample_subscription_stats(config,records):
+    if not needs_stats(records):
+        return False
+    if (config.get('api') or {}).get('listen')!=STATS_SOCKET:
+        raise ActionError('Приватный StatsService не настроен.')
+    generation=run('systemctl','show','--property=InvocationID','--value','xray',timeout=5,check=True)['message'].strip()
+    if not re.fullmatch(r'[0-9a-f]{32}',generation) or generation=='0'*32:
+        raise ActionError('Нет активного процесса Xray для статистики.')
+    counters={}
+    for item in stats_command('statsquery','-pattern','user>>>sub-').get('stat',[]):
+        match=re.fullmatch(r'user>>>sub-([0-9a-f]{32})>>>traffic>>>(uplink|downlink)',item.get('name',''))
+        if match:
+            counters[(match[1],match[2])]=max(0,int(item.get('value',0)))
+    ips={}
+    if any(r.get('ipLimit',0) for r in records):
+        for item in stats_command('statsonlineiplist','-all').get('users',[]):
+            email=item.get('email','')
+            if isinstance(email,str) and email.startswith('sub-'):
+                ips[email[4:]]=len({row.get('ip') for row in item.get('ips',[]) if row.get('ip')})
+    # Reject a sample spanning a core restart.
+    after=run('systemctl','show','--property=InvocationID','--value','xray',timeout=5,check=True)['message'].strip()
+    if generation!=after: raise ActionError('Xray перезапустился во время измерения.')
+    changed=False
+    for record in records:
+        if not record.get('trafficGb',0) and not record.get('ipLimit',0): continue
+        before=dict(record)
+        rid=record['id'];same=record.get('statsGeneration')==generation
+        up=counters.get((rid,'uplink'),record.get('lastUp',0) if same else 0)
+        down=counters.get((rid,'downlink'),record.get('lastDown',0) if same else 0)
+        subscriptions.update_counters(record,generation,up,down,ips.get(rid,0))
+        record['statsAvailable']=True
+        record['statsUpdated']=int(time.time())
+        changed=changed or before!=record
+    return changed
+
+def checkpoint_stats(config,records):
+    try:
+        if sample_subscription_stats(config,records):
+            subscriptions.publish(records)
+    except (ActionError,OSError,ValueError,TypeError,subprocess.SubprocessError):
+        # Do not silently report zero usage if the collector is unavailable.
+        changed=False
+        for record in records:
+            if (record.get('trafficGb') or record.get('ipLimit')) and record.get('statsAvailable') is not False:
+                record['statsAvailable']=False
+                changed=True
+        if changed: subscriptions.publish(records)
+        print('MollRay: subscription statistics unavailable',flush=True)
+
+def enforce_subscription_limits():
+    with LOCK:
+        records=subscriptions.load()
+        if not records or not XRAY_CONFIG.is_file(): return
+        raw=XRAY_CONFIG.read_bytes()
+        config=json.loads(raw)
+        checkpoint_stats(config,records)
+        before=json.dumps(config,sort_keys=True)
+        subscriptions.remove_blocked_clients(config,records)
+        if json.dumps(config,sort_keys=True)!=before:
+            apply_xray(json.dumps(config,ensure_ascii=False,indent=2),
+                       hashlib.sha256(raw).hexdigest(),subscription_records=records,preserve_inactive=True)
+
+def limit_monitor():
+    while True:
+        try: enforce_subscription_limits()
+        except (ActionError,OSError,ValueError,TypeError,subprocess.SubprocessError):
+            print('MollRay: subscription limit reconciliation failed',flush=True)
+        time.sleep(STATS_INTERVAL)
+
+def subscription_access(request):
+    """Public route can only check/enroll a device for a known bearer URL."""
+    with LOCK:
+        records=subscriptions.load()
+        path=request.get('path')
+        if not isinstance(path,str) or not path.isascii() or len(path)>180:
+            return {'ok':False,'error':'Not found'}
+        record=next((r for r in records if secrets.compare_digest(r['path'],path)),None)
+        if record is None: return {'ok':False,'error':'Not found'}
+        reason=subscriptions.limit_reason(record)
+        if not reason:
+            reason,changed=subscriptions.authorize_device(record,request.get('hwid'),request.get('head') is True)
+            if changed: subscriptions.publish(records)
+        return {'ok':True,'reason':reason}
+
+def apply_xray(config, revision=None, subscription_records=None, preserve_inactive=False):
     with LOCK:
         previous = XRAY_CONFIG.read_bytes() if XRAY_CONFIG.exists() else None
         current_revision = hashlib.sha256(previous or b'').hexdigest()
         if revision is not None and revision != current_revision:
             raise ActionError('Конфигурация изменилась на сервере. Обновите страницу перед сохранением.')
         records = subscriptions.load() if subscription_records is None else subscription_records
+        if subscription_records is None and records and previous:
+            checkpoint_stats(json.loads(previous),records)
+        if records:
+            draft=json.loads(config)
+            subscriptions.remove_blocked_clients(draft,records)
+            configure_subscription_stats(draft,records)
+            if needs_stats(records): prepare_stats_directory()
+            config=json.dumps(draft,ensure_ascii=False,indent=2)
+        tested=validate_xray(config)
+        if not tested['ok']:
+            raise ActionError('Xray отклонил конфигурацию: '+tested['message'])
         projection = None
         if records or subscription_records is not None:
             domain, _ = subscriptions.site_settings()
@@ -115,9 +261,10 @@ def apply_xray(config, revision=None, subscription_records=None):
         backup = make_backup(XRAY_CONFIG, 'xray')
         atomic_write(XRAY_CONFIG, config.encode('utf-8'))
         try:
-            run('systemctl', 'restart', 'xray', timeout=20, check=True)
-            time.sleep(0.5)
-            run('systemctl', 'is-active', 'xray', timeout=5, check=True)
+            if was_active or not preserve_inactive:
+                run('systemctl', 'restart', 'xray', timeout=20, check=True)
+                time.sleep(0.5)
+                run('systemctl', 'is-active', 'xray', timeout=5, check=True)
             if projection is not None:
                 make_backup(subscriptions.STATE, 'subscriptions')
                 subscriptions.publish(projection)
@@ -132,6 +279,8 @@ def apply_xray(config, revision=None, subscription_records=None):
                 raise ActionError('Конфигурация восстановлена, но восстановить состояние Xray не удалось: ' + str(rollback_error)) from error
             raise ActionError('Xray не запустился; предыдущая конфигурация восстановлена. ' + str(error))
         message = 'Конфигурация применена, Xray перезапущен.'
+        if preserve_inactive and not was_active:
+            return {'ok': True, 'message': 'Конфигурация обновлена; Xray оставлен остановленным.', 'backup': backup, 'revision': hashlib.sha256(config.encode('utf-8')).hexdigest()}
         try:
             enabled = run('systemctl', 'enable', 'xray', timeout=10)
             if not enabled['ok']:
@@ -150,6 +299,7 @@ def subscription_action(request):
         domain, panel_path = subscriptions.site_settings()
         if request.get('action') == 'subscriptions_list':
             return subscriptions.admin_list(config, records, domain)
+        checkpoint_stats(config,records)
         changed = subscriptions.mutate(config, records, request, domain, panel_path)
         result = apply_xray(json.dumps(config, ensure_ascii=False, indent=2),
                             hashlib.sha256(raw).hexdigest(), subscription_records=changed)
@@ -486,12 +636,79 @@ def reality_generate():
     keys = reality_keys({})
     return {**keys, 'target': scan['selected']['target'], 'serverName': scan['selected']['serverName']}
 
+PSIPHON_ENV = pathlib.Path('/etc/default/vps-psiphon')
+
+def integration_status():
+    """Read-only detection of existing installations; no external installer execution."""
+    result={'ok':True,'telemtWeb':{'configured':False,'listeners':[],'vhosts':[]},
+            'psiphon':{'configured':False,'outbound':None}}
+    if TELEMT_CONFIG.is_file():
+        try:
+            cfg=tomllib.loads(TELEMT_CONFIG.read_text())
+            web=cfg.get('web',{})
+            users=cfg.get('access',{}).get('users',{})
+            entry=result['telemtWeb']
+            entry['configured']=web.get('enabled',False) is True
+            entry['listeners']=[{'ip':row.get('ip',''),'port':row.get('port')}
+                                for row in cfg.get('server',{}).get('listeners',[])
+                                if row.get('transport')=='web']
+            entry['carrier']=web.get('carrier','https')
+            for vhost in web.get('vhosts',[]):
+                path=vhost.get('base_path','')
+                if not isinstance(path,str) or (path and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9][A-Za-z0-9_-]*)*',path)):
+                    continue
+                hosts=vhost.get('hosts') or [vhost.get('host','')]
+                for host in hosts:
+                    if not isinstance(host,str) or not re.fullmatch(r'[A-Za-z0-9.-]+',host) or '.' not in host:
+                        continue
+                    links=[]
+                    for profile in vhost.get('profiles',[]):
+                        user=profile.get('user')
+                        secret=users.get(user)
+                        mode=profile.get('secret_mode','plain')
+                        if not isinstance(secret,str) or not re.fullmatch(r'[0-9a-fA-F]{32}',secret) or mode not in ('plain','dd'):
+                            continue
+                        value=(b'\xdd' if mode=='dd' else b'')+bytes.fromhex(secret)
+                        target=host+('/'+path if path else '')
+                        if path:
+                            value=base64.urlsafe_b64encode(b'\x70'+value).decode().rstrip('=')
+                        else:
+                            value=value.hex()
+                        links.append({'user':user,'url':'tg://webproxy?'+urllib.parse.urlencode({'server':target,'secret':value})})
+                    entry['vhosts'].append({'host':host,'path':path,'links':links})
+        except (ValueError,OSError,TypeError,AttributeError):
+            result['telemtWeb']['error']='Не удалось прочитать WEB-конфигурацию Telemt.'
+    p=PSIPHON_ENV
+    if p.is_file():
+        entry=result['psiphon']
+        entry['configured']=True
+        data={}
+        for line in p.read_text().splitlines():
+            match=re.fullmatch(r'(BIND|SOCKS_PORT|EGRESS_REGION|VERSION)=([A-Za-z0-9.:_-]*)',line)
+            if match: data[match[1]]=match[2]
+        entry['version']=data.get('VERSION','')
+        entry['region']=data.get('EGRESS_REGION','')
+        state=run('systemctl','is-active','vps-psiphon',timeout=5)
+        entry['state']=state['message'].split('\n')[0]
+        try:
+            addr=ipaddress.ip_address(data.get('BIND',''))
+            port=int(data.get('SOCKS_PORT',''))
+            # Reject wildcard and public listeners; accept only loopback or RFC1918/ULA.
+            private=addr.is_loopback or (addr.version==4 and any(addr in ipaddress.ip_network(n) for n in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16'))) or (addr.version==6 and addr in ipaddress.ip_network('fc00::/7'))
+            if not private or not 1<=port<=65535: raise ValueError()
+            entry['outbound']={'tag':'psiphon','protocol':'socks','settings':{'servers':[{'address':str(addr),'port':port}]}}
+        except ValueError:
+            entry['error']='SOCKS-адрес отсутствует или не является приватным.'
+    return result
+
 def dispatch(request):
     if not isinstance(request, dict):
         raise ActionError('Некорректный запрос.')
     action = request.get('action')
     if action == 'status': return status()
+    if action == 'integrations': return integration_status()
     if action in ('subscriptions_list','subscription_save'): return subscription_action(request)
+    if action == 'subscription_access': return subscription_access(request)
     if action == 'update_check': return updater.check()
     if action == 'update_status': return updater.status()
     if action == 'update_start': return updater.start(request.get('sha'))
@@ -523,7 +740,13 @@ def dispatch(request):
         if name == 'nginx':
             check = run('nginx', '-t', timeout=10)
             if not check['ok']: raise ActionError(check['message'])
-        result = run('systemctl', operation, name, timeout=25)
+        if name=='xray' and operation in ('stop','restart','reload'):
+            with LOCK:
+                if XRAY_CONFIG.is_file():
+                    checkpoint_stats(json.loads(XRAY_CONFIG.read_text()),subscriptions.load())
+                result = run('systemctl', operation, name, timeout=25)
+        else:
+            result = run('systemctl', operation, name, timeout=25)
         if result['ok'] and name != 'nginx' and operation == 'start':
             run('systemctl', 'enable', name, timeout=10)
         return result
@@ -564,6 +787,7 @@ def main():
             os.chown(SOCKET, 0, group)
             os.chmod(SOCKET, 0o660)
             print('MollRay agent ready', flush=True)
+            threading.Thread(target=limit_monitor,daemon=True,name='subscription-limits').start()
             server.serve_forever()
     finally:
         os.umask(old_umask)
