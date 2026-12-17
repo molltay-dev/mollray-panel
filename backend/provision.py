@@ -6,6 +6,9 @@ The existing native Telemt service and Xray routing are not modified here.
 """
 import base64
 import hashlib
+import hmac
+import http.client
+import ssl
 import fcntl
 import ipaddress
 import json
@@ -197,7 +200,8 @@ def web_route(text,path,port):
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
+        # Fixed HTTPS carrier uses ordinary HTTP, not an unconditional Upgrade.
+        proxy_set_header Connection "";
         proxy_buffering off;
         proxy_request_buffering off;
         proxy_next_upstream off;
@@ -216,19 +220,49 @@ def web_settings():
     vhost=cfg['web']['vhosts'][0]
     return vhost['host'],vhost['base_path'],cfg['server']['port'],cfg['access']['users']['mollray']
 
-def wait_web(port,domain,path):
-    import http.client
-    for _ in range(35):
+RECOVERY_MEDIA='application/vnd.telemt.web-recovery+json'
+
+def web_probe(domain,path,port,secret,tls=False):
+    """Authenticate against the published WEB recovery contract, not the decoy.
+    Never log the capability or returned bootstrap. The TLS probe also verifies
+    SNI, certificate, Nginx routing and forwarding through the actual vhost.
+    """
+    context=b'tdesktop-web-proxy-bridge-v2\n'+domain.encode()+b'\n'+path.encode()
+    digest=hmac.new(b'\xdd'+bytes.fromhex(secret),context,hashlib.sha256).digest()
+    capability=base64.urlsafe_b64encode(digest).decode().rstrip('=')
+    if tls:
+        class LocalHTTPS(http.client.HTTPSConnection):
+            def connect(self):
+                raw=socket.create_connection(('127.0.0.1',self.port),self.timeout)
+                try: self.sock=self._context.wrap_socket(raw,server_hostname=self.host)
+                except Exception: raw.close();raise
+        conn=LocalHTTPS(domain,443,timeout=5,context=ssl.create_default_context())
+    else:
+        conn=http.client.HTTPConnection('127.0.0.1',port,timeout=3)
+    try:
+        conn.request('GET','/'+path+'/?bridge='+capability,headers={
+            'Host':domain,'X-Forwarded-For':'127.0.0.1','Accept':RECOVERY_MEDIA,
+            'User-Agent':'MollRay-Health/0.7.1'})
+        response=conn.getresponse()
+        body=response.read(1025)
+        if response.status!=200 or response.getheader('Content-Type','').split(';')[0]!=RECOVERY_MEDIA:
+            raise ProvisionError('WEB '+('HTTPS' if tls else 'backend')+': HTTP '+str(response.status)+' без recovery-ответа.')
+        data=json.loads(body)
+        if len(body)>1024 or data.get('v')!=1 or not re.fullmatch(r'[A-Za-z0-9_-]{43}',data.get('bootstrap','')):
+            raise ProvisionError('WEB: неверный recovery-ответ.')
+    finally:
+        conn.close()
+
+def wait_web(port,domain,path,secret):
+    error='listener недоступен'
+    for _ in range(25):
         try:
-            conn=http.client.HTTPConnection('127.0.0.1',port,timeout=2)
-            conn.request('GET','/'+path+'/',headers={'Host':domain,'X-Forwarded-For':'127.0.0.1'})
-            response=conn.getresponse()
-            body=response.read(65536)
-            conn.close()
-            if response.status==200 and body: return
-        except OSError: pass
+            web_probe(domain,path,port,secret)
+            return
+        except (OSError,ValueError,TypeError,http.client.HTTPException) as exc:
+            error=str(exc) if isinstance(exc,ProvisionError) else type(exc).__name__
         time.sleep(1)
-    raise ProvisionError('WEB listener не прошёл локальную HTTP-проверку.')
+    raise ProvisionError('WEB: '+error+'. См. journalctl -u mollray-web.')
 
 def install_web():
     domain,_=subscriptions.site_settings()
@@ -248,8 +282,9 @@ def install_web():
     new_nginx=web_route(old_nginx,path,port)
     config=make_web_config(domain,address,port,path,secret).encode()
     if WEB_CONFIG.exists() and WEB_CONFIG.read_bytes()==config and WEB_BINARY.exists() and old_nginx==new_nginx and active('mollray-web'):
-        wait_web(port,domain,path)
-        return 'WEB уже настроен и отвечает; настройки и ключ сохранены.'
+        wait_web(port,domain,path,secret)
+        web_probe(domain,path,port,secret,tls=True)
+        return 'WEB: backend и HTTPS recovery проверены; ключ сохранён.'
     # Separate instance avoids altering native Telemt users, ports and service.
     with tempfile.TemporaryDirectory() as tmp:
         if not WEB_BINARY.exists(): fetch_web_binary(Path(tmp))
@@ -283,12 +318,15 @@ WantedBy=multi-user.target
         atomic(WEB_UNIT,unit.encode(),0o644)
         command('systemctl','daemon-reload')
         command('systemctl','restart','mollray-web')
-        wait_web(port,domain,path)
+        wait_web(port,domain,path,secret)
         deploy.replace_file(deploy.NGINX,new_nginx)
         command('nginx','-t')
         command('systemctl','reload','nginx')
+        web_probe(domain,path,port,secret,tls=True)
         command('systemctl','enable','mollray-web')
     except Exception:
+        # Save service diagnostics before removing an unsuccessful unit.
+        subprocess.run(['journalctl','-u','mollray-web','-n','40','--no-pager'],check=False,timeout=10)
         deploy.replace_file(deploy.NGINX,old_nginx)
         subprocess.run(['nginx','-t'],check=False)
         subprocess.run(['systemctl','reload','nginx'],check=False)
@@ -299,7 +337,7 @@ WantedBy=multi-user.target
         subprocess.run(['systemctl','daemon-reload'],check=False)
         subprocess.run(['systemctl','restart' if was_active else 'stop','mollray-web'],check=False)
         raise
-    return 'WEB запущен, локальный HTTP отвечает; требуется проверка Telegram.'
+    return 'WEB: authenticated recovery через backend и HTTPS работает. Передача Telegram требует клиентской проверки.'
 
 def install_psiphon():
     if PSIPHON_ENV.exists():
