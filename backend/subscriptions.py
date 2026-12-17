@@ -500,6 +500,7 @@ def builtin_profiles():
     return [
         {'id':'ru','name':'RU — локальные сервисы','default':'Proxy','rules':[row('Direct',['ru','рф','su']+GOV_RU)],'updated':1797465600},
         {'id':'ch','name':'CH — Швейцария','default':'Proxy','rules':[row('Direct',['ch']+GOV_CH)],'updated':1797465600},
+        {'id':'cn','name':'CN — Китай','default':'Proxy','rules':[row('Direct',['cn'])],'updated':1797465600},
         {'id':'gov','name':'Госсайты RU / CH','default':'Proxy','rules':[row('Direct',GOV_RU+GOV_CH)],'updated':1797465600},
         {'id':'social','name':'Социальные сети','default':'Direct','rules':[row('Proxy',SOCIAL)],'updated':1797465600},
         {'id':'telegram','name':'Только домены Telegram (JSON)','default':'Block','rules':[row('Proxy',TELEGRAM)],'updated':1797465600},
@@ -609,7 +610,7 @@ def ordinary_routing(record,provider='happ'):
     key=record.get('routeProfile') or ''
     if any(v!=key for v in (record.get('routeOverrides') or {}).values()):
         raise SubscriptionError('Разные профили отдельных конфигов требуют JSON-подписку.')
-    if not key: return None
+    if not key: return ('incy' if provider=='incy' else 'happ')+'://routing/off' if 'routeProfile' in record else None
     profile=profile_map().get(key)
     if not profile: raise SubscriptionError('Профиль не найден.')
     if profile['default']=='Block' or any(r['action']=='Redirect' for r in profile['rules']):
@@ -621,3 +622,17 @@ def ordinary_routing(record,provider='happ'):
         data[action+'Ip']=list(dict.fromkeys(x for r in profile['rules'] if r['action']==action for x in r['ips']))
     payload=base64.b64encode(json.dumps(data,ensure_ascii=False,separators=(',',':')).encode()).decode()
     return ('incy' if provider=='incy' else 'happ')+'://routing/onadd/'+payload
+
+
+def select_feed_node(record,node):
+    """Subset of an already authorized subscription, not another credential."""
+    if not isinstance(node,str) or node not in record['tags']:
+        raise SubscriptionError('Подключение не найдено.')
+    key=(record.get('routeOverrides') or {}).get(node,record.get('routeProfile') or '')
+    result=dict(record,routeProfile=key,routeOverrides={},tags=[node])
+    if limit_reason(record): return result
+    links=base64.b64decode(record['feed'],validate=True).decode().splitlines()
+    filtered=[link for link in links if link and client_config_from_link(link)['remarks']==node]
+    if not filtered: raise SubscriptionError('Подключение недоступно.')
+    result['feed']=base64.b64encode(('\n'.join(filtered)+'\n').encode()).decode()
+    return result
