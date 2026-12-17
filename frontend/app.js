@@ -181,7 +181,7 @@ async function subscriptionPage(){
  const routeOptions=['',...availableProfiles.map(p=>p.id)];
  const profile=field(form,'Маршрутизация подписки',record?.routeProfile||'',routeOptions);
  for(const o of profile.options)o.textContent=o.value?availableProfiles.find(p=>p.id===o.value)?.name||o.value:'Без профиля';
- form.append(create('p','В JSON можно выбрать отдельный профиль для каждого подключения. Обычная подписка поддерживает один профиль без Redirect и Block по умолчанию.','small muted'));
+ form.append(create('p','В JSON можно выбрать отдельный профиль для каждого подключения. Обычная подписка поддерживает один профиль без Redirect и Block по умолчанию; разные профили экспортируйте отдельными ссылками по подключениям либо одним JSON.','small muted'));
  const overrideInputs=[];
  const picker=create('div',undefined,'subscription-picker');
  const search=field(picker,'Поиск inbound','');search.placeholder='Название, протокол, порт, транспорт';
@@ -235,19 +235,20 @@ async function subscriptionPage(){
  let format='links';
  const formatBox=create('div',undefined,'grid2'),formatInput=field(formatBox,'Формат содержимого','links',['links','json']);
  formatInput.options[0].textContent='Base64 / обычные ссылки';formatInput.options[1].textContent='Xray JSON';
- const url=()=>record.url+(format==='json'?'?format=json':'');
+ const node=field(formatBox,'Подключение для экспорта','',['',...record.tags]);node.options[0].textContent='Все подключения';for(const o of Array.from(node.options).slice(1))o.textContent=o.value;
+ const url=()=>{const q=new URLSearchParams();if(format==='json')q.set('format','json');if(node.value)q.set('node',node.value);return record.url+(q.size?'?'+q.toString():'')};
  function set(value){output.value=value;qr.hidden=true;qr.removeAttribute('src')}
- formatInput.onchange=()=>{format=formatInput.value;set(url())};
+ formatInput.onchange=()=>{format=formatInput.value;set(url())};node.onchange=()=>set(url());
  const controls=create('div',undefined,'toolbar');
  controls.append(button('Обычный HTTPS',()=>set(url())),button('JSON подписка',()=>{formatInput.value='json';format='json';set(url())}),button('Happ crypt5 (отправить URL в Happ)',async()=>{
  
- const result=await act(()=>request('subscription/crypto','POST',{id:record.id,provider:'happ',format,consent:true}));
+ const result=await act(()=>request('subscription/crypto','POST',{id:record.id,provider:'happ',format,...(node.value?{node:node.value}:{}),consent:true}));
  if(result&&panel.isConnected)set(result.link)
  }),button('Happ crypt4 (локально)',async()=>{
- const result=await act(()=>request('subscription/crypto','POST',{id:record.id,provider:'happ4',format}));
+ const result=await act(()=>request('subscription/crypto','POST',{id:record.id,provider:'happ4',format,...(node.value?{node:node.value}:{})}));
  if(result&&panel.isConnected)set(result.link)
  }),button('INCY crypt1',async()=>{
- const result=await act(()=>request('subscription/crypto','POST',{id:record.id,provider:'incy',format}));
+ const result=await act(()=>request('subscription/crypto','POST',{id:record.id,provider:'incy',format,...(node.value?{node:node.value}:{})}));
  if(result&&panel.isConnected)set(result.link)
  }),button('Копировать',()=>navigator.clipboard.writeText(output.value).catch(e=>flash(e.message,true))),button('QR-код',async()=>{
  const result=await act(()=>request('qr','POST',{value:output.value}));if(result&&panel.isConnected){qr.src=result.image;qr.hidden=false}
@@ -766,7 +767,7 @@ async function profilesPage(){
  try{
  let data=await request('profiles');if(!view.isConnected)return;
  const box=create('section',undefined,'box'),list=create('div'),form=create('section',undefined,'box routing-form');let editing=false;
- box.append(button('← Серверные правила',()=>selectPage('routing')),create('h2','Персональные маршруты'),create('p','Профили для клиентских подписок. RU и CH — региональные шаблоны, не результат замеров скорости. CH означает Швейцарию. Direct — соединение с устройства, Proxy — выбранный сервер, Block — отказ, Redirect — смена назначения (только JSON).','muted'),button('+ Создать профиль',()=>edit(null),'primary'),list);
+ box.append(button('← Серверные правила',()=>selectPage('routing')),create('h2','Персональные маршруты'),create('p','Профили для клиентских подписок. RU и CH — региональные шаблоны, не результат замеров скорости. CH означает Швейцарию, CN — Китай. Direct отправляет выбранный трафик вне туннеля. Direct — соединение с устройства, Proxy — выбранный сервер, Block — отказ, Redirect — смена назначения (только JSON).','muted'),button('+ Создать профиль',()=>edit(null),'primary'),list);
  leaveGuard=()=>{if(editing){flash('Сохраните профиль или отмените форму.',true);return false}return true};
  function draw(){
  list.replaceChildren();
