@@ -161,6 +161,74 @@ class SubscriptionTests(unittest.TestCase):
                 link=subs.build_link(node,{'id':EXISTING},DOMAIN,lambda private:PUB)
                 result=subs.client_config_from_link(link)['outbounds'][0]['streamSettings']
                 self.assertEqual(result[transport+'Settings'],settings)
+    def test_limit_values_validate_and_expiry_removes_credentials(self):
+        cfg=config()
+        records=create_record(cfg,['raw'])
+        r=records[0]
+        updated=subs.mutate(cfg,records,{'operation':'edit','id':r['id'],'name':'Expired','tags':['raw'],'expires':'2000-01-01','trafficGb':12,'hwidLimit':2,'ipLimit':3},DOMAIN,'')
+        self.assertEqual(subs.limit_reason(updated[0]),'Срок подписки истёк')
+        self.assertEqual(len(cfg['inbounds'][0]['settings']['clients']),1)
+        self.assertEqual(subs.project(cfg,updated,DOMAIN,lambda private:PUB)[0]['count'],0)
+        for payload in ({'trafficGb':-1},{'hwidLimit':True},{'expires':'2025-02-29'},{'ipLimit':101}):
+            with self.assertRaises(subs.SubscriptionError):subs.limits_for(payload)
+    def test_hwid_enrollment_only_new_device_is_denied(self):
+        record={'id':'a'*32,'hwidLimit':2}
+        self.assertEqual(subs.authorize_device(record,'device1',True),(None,False))
+        self.assertEqual(record['devices'],[])
+        self.assertEqual(subs.authorize_device(record,'device1'),(None,True))
+        self.assertEqual(subs.authorize_device(record,'device2'),(None,True))
+        self.assertEqual(subs.authorize_device(record,'device3'),('Превышен лимит HWID',False))
+        self.assertEqual(subs.authorize_device(record,'device1'),(None,False))
+        self.assertNotIn('device1',str(record['devices']))
+        self.assertEqual(subs.authorize_device(record,''),('Клиент не передал HWID',False))
+    def test_counter_checkpoint_accumulates_across_generations_and_reset(self):
+        record={'id':'a'*32,'trafficGb':1,'ipLimit':2}
+        subs.update_counters(record,'first',100,200,1)
+        subs.update_counters(record,'first',150,250,3)
+        self.assertEqual((record['usageUp'],record['usageDown']),(150,250))
+        self.assertEqual(subs.limit_reason(record),'Превышен лимит IP')
+        subs.update_counters(record,'second',10,20,0)
+        self.assertEqual((record['usageUp'],record['usageDown']),(160,270))
+        self.assertEqual(subs.limit_reason(record),'Превышен лимит IP')
+        record.update(usageUp=0,usageDown=0,ipPeakViolation=0)
+        subs.update_counters(record,'second',11,21,1)
+        self.assertEqual((record['usageUp'],record['usageDown']),(1,1))
+        record.update(usageUp=1000000000)
+        self.assertEqual(subs.limit_reason(record),'Лимит трафика исчерпан')
+    def test_warning_feeds_no_real_credentials(self):
+        reason='Лимит трафика исчерпан'
+        line=base64.b64decode(subs.warning_feed(reason)).decode().strip()
+        profile=json.loads(base64.b64decode(line.split('://',1)[1]))
+        self.assertEqual(profile['add'],'0.0.0.0')
+        self.assertEqual(profile['ps'],'🚨 '+reason)
+        self.assertEqual(json.loads(subs.warning_feed(reason,True))[0]['outbounds'][0]['protocol'],'blackhole')
+    def test_stats_configuration_does_not_replace_custom_api_or_policy(self):
+        agent=load('backend/agent.py','mollray_v06_agent')
+        cfg=config()
+        records=create_record(cfg,['raw'])
+        records[0]['trafficGb']=1
+        cfg['policy']={'levels':{'0':{'connIdle':20}}}
+        agent.configure_subscription_stats(cfg,records)
+        self.assertEqual(cfg['api']['listen'],agent.STATS_SOCKET)
+        self.assertEqual(cfg['api']['services'],['StatsService'])
+        self.assertEqual(cfg['policy']['levels']['0']['connIdle'],20)
+        self.assertTrue(cfg['policy']['levels']['0']['statsUserOnline'])
+        cfg['api']={'tag':'existing','listen':'127.0.0.1:8080','services':['HandlerService']}
+        with self.assertRaises(agent.ActionError):agent.configure_subscription_stats(cfg,records)
+        self.assertEqual(cfg['api']['tag'],'existing')
+    def test_stats_parser_keeps_traffic_and_counts_distinct_ips(self):
+        agent=load('backend/agent.py','mollray_stats_parser')
+        rid='a'*32
+        records=[{'id':rid,'trafficGb':1,'ipLimit':1}]
+        cfg={'api':{'listen':agent.STATS_SOCKET}}
+        samples=[{'stat':[{'name':'user>>>sub-'+rid+'>>>traffic>>>uplink','value':'12'},{'name':'user>>>sub-'+rid+'>>>traffic>>>downlink','value':'34'}]},
+                 {'users':[{'email':'sub-'+rid,'ips':[{'ip':'1.1.1.1'},{'ip':'1.1.1.1'},{'ip':'8.8.8.8'}]}]}]
+        with patch.object(agent,'run',return_value={'message':'b'*32}),patch.object(agent,'stats_command',side_effect=samples):
+            self.assertTrue(agent.sample_subscription_stats(cfg,records))
+        self.assertEqual(records[0]['usageUp'],12)
+        self.assertEqual(records[0]['usageDown'],34)
+        self.assertEqual(records[0]['onlineIps'],2)
+        self.assertEqual(subs.limit_reason(records[0]),'Превышен лимит IP')
     def test_atomic_publish_restricted_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
             state=Path(tmp)/'data'/'feeds.json'
@@ -229,6 +297,33 @@ class PublicWebTests(unittest.TestCase):
         self.assertEqual(decrypt_link(result['link']).url,'https://'+DOMAIN+self.record['path']+'?format=json')
         with self.assertRaises(ValueError):
             self.module.encrypted_subscription({'id':self.record['id'],'provider':'incy','format':'invalid'})
+    def test_expired_public_feed_returns_warning_and_usage(self):
+        self.record.update(expires='2000-01-01',trafficGb=10,usageUp=42,usageDown=58,feed='')
+        subs.STATE.write_text(json.dumps([self.record]))
+        headers={'X-MollRay-Public':'1'}
+        code,response,body=self.call('GET',self.record['path'],headers=headers)
+        self.assertEqual(code,200)
+        self.assertIn('upload=42; download=58; total=10000000000',response['subscription-userinfo'])
+        link=base64.b64decode(body).decode().strip()
+        self.assertEqual(json.loads(base64.b64decode(link.split('://',1)[1]))['ps'],'🚨 Срок подписки истёк')
+        code,response,body=self.call('GET',self.record['path']+'?format=json',headers=headers)
+        self.assertEqual(code,200)
+        self.assertEqual(json.loads(body)[0]['outbounds'][0]['protocol'],'blackhole')
+    def test_hwid_denied_feed_only_returns_warning(self):
+        self.record.update(hwidLimit=1)
+        subs.STATE.write_text(json.dumps([self.record]))
+        with patch.object(self.module,'ask_agent',return_value={'ok':True,'reason':'Превышен лимит HWID'}) as agent:
+            code,response,body=self.call('GET',self.record['path'],headers={'X-MollRay-Public':'1','X-HWID':'device2'})
+        self.assertEqual(code,200)
+        self.assertEqual(response['x-hwid-max-devices-reached'],'true')
+        self.assertNotEqual(body.decode(),self.record['feed'])
+        agent.assert_called_once_with({'action':'subscription_access','path':self.record['path'],'hwid':'device2','head':False})
+    def test_local_happ4_uses_official_4096_bit_key_without_network(self):
+        with patch.object(self.module.urllib.request,'build_opener') as opener:
+            result=self.module.encrypted_subscription({'id':self.record['id'],'provider':'happ4'})
+            opener.assert_not_called()
+        self.assertTrue(result['link'].startswith('happ://crypt4/'))
+        self.assertEqual(len(base64.b64decode(result['link'].split('crypt4/',1)[1])),512)
     def test_incy_real_official_encoder(self):
         from incy_link_encoder import decrypt_link
         result=self.module.encrypted_subscription({'id':self.record['id'],'provider':'incy'})
