@@ -204,7 +204,7 @@ class TrustIntegrationTests(unittest.TestCase):
                             break
                         except OSError: time.sleep(.15)
                     else:self.fail('TrustTunnel TLS listener unavailable')
-                    exported=subprocess.run([binary,str(directory/'vpn.toml'),str(directory/'hosts.toml'),'-c','alice','-a','localhost:'+str(port)],check=True,capture_output=True,timeout=10)
+                    exported=subprocess.run([binary,str(directory/'vpn.toml'),str(directory/'hosts.toml'),'-c','alice','-a','localhost:'+str(port),'--format','toml'],check=True,capture_output=True,timeout=10)
                     self.assertIn(b'alice',exported.stdout)
                     self.assertIn(b'synthetic-test-password',exported.stdout)
                 finally:
