@@ -60,6 +60,9 @@ def encrypted_subscription(request):
     if not SITE_DOMAIN or not SITE_DOMAIN.isascii() or any(c in SITE_DOMAIN for c in '/:@?#'):
         raise ValueError('Не настроен публичный домен.')
     url='https://'+SITE_DOMAIN+record['path']
+    format=request.get('format','links')
+    if format not in ('links','json'): raise ValueError('Неизвестный формат подписки.')
+    if format=='json': url+='?format=json'
     provider=request.get('provider')
     if provider=='incy':
         from incy_link_encoder import encrypt_link
@@ -130,7 +133,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def public_feed(self):
         # This marker is overwritten by nginx in the dedicated public named
         # location. It always disables all administrative routing.
-        path=urllib.parse.urlsplit(self.path).path
+        parsed=urllib.parse.urlsplit(self.path)
+        path=parsed.path
         if not path.isascii():
             return self.respond(404,b'Not found','text/plain; charset=utf-8')
         try: record=subscriptions.find_public(path)
@@ -138,8 +142,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.respond(503,b'Unavailable','text/plain; charset=utf-8')
         if not record: return self.respond(404,b'Not found','text/plain; charset=utf-8')
         title='base64:'+base64.b64encode(record['name'].encode()).decode()
-        return self.respond(200,record['feed'].encode('ascii'),'text/plain; charset=utf-8',
-                            {'profile-title':title,'profile-update-interval':'12','subscription-userinfo':'0'})
+        headers={'profile-title':title,'profile-update-interval':'12','subscription-userinfo':'0'}
+        if urllib.parse.parse_qs(parsed.query).get('format')==['json']:
+            try: body=subscriptions.json_feed(record)
+            except (ValueError,TypeError,KeyError,UnicodeError):
+                return self.respond(503,b'JSON subscription unavailable','text/plain; charset=utf-8')
+            return self.respond(200,body,'application/json; charset=utf-8',headers)
+        return self.respond(200,record['feed'].encode('ascii'),'text/plain; charset=utf-8',headers)
     def do_HEAD(self):
         if self.headers.get('X-MollRay-Public')=='1': return self.public_feed()
         return self.respond(404,b'Not found','text/plain; charset=utf-8')
