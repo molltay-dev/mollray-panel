@@ -896,6 +896,58 @@ async function profilesPage(){
  draw();form.hidden=true;view.replaceChildren(box,form)
  }catch(e){if(view.isConnected)view.replaceChildren(create('p',e.message,'notice'))}
 }
+function routingTabs(parent,current){
+ const bar=create('div',undefined,'toolbar routing-tabs');
+ for(const [key,label] of [['routing','Правила'],['outbounds','Outbounds'],['balancers','Балансировщики'],['profiles','Персональные маршруты'],['routingJson','Routing JSON']]){
+ const item=button(label,()=>selectPage(key),key===current?'primary':'');bar.append(item)
+ }
+ parent.append(bar)
+}
+async function workspacePage(section){
+ const view=root();
+ try{
+ const data=await request('routing/workspace');if(!view.isConnected)return;
+ const box=create('section',undefined,'box'),list=create('div'),form=create('section',undefined,'box routing-form');let editing=false,dirty=false;
+ let rows=JSON.parse(JSON.stringify(data[section]));
+ routingTabs(box,section==='routing'?'routingJson':section);
+ box.append(create('h2',section==='outbounds'?'Исходящие соединения':section==='balancers'?'Балансировщики':'Routing JSON'),
+ create('p','Работа только с выбранной секцией Xray. Применение проверяется ядром, сохраняет остальные секции и выполняет откат при ошибке. Защищённые маршруты DNS/Psiphon редактируются в своих разделах.','muted'));
+ const submit=(items,validate=false)=>act(()=>request('routing/workspace/'+(validate?'validate':'apply'),'POST',{section,items,revision:data.revision}));
+ leaveGuard=()=>{if(editing||dirty){flash('Сохраните изменения или отмените форму.',true);return false}return true};
+ if(section==='routing'){
+ const input=create('textarea',undefined,'editor');input.value=JSON.stringify(rows,null,2);input.setAttribute('aria-label','Routing JSON');input.spellcheck=false;input.oninput=()=>{dirty=true};
+ const parse=()=>{try{return JSON.parse(input.value)}catch(e){flash(e.message,true);return null}};
+ box.append(input,button('Проверить JSON',()=>{const parsed=parse();if(parsed)submit(parsed,true)}),button('Сохранить JSON',async()=>{const parsed=parse();if(!parsed)return;const result=await submit(parsed);if(result&&view.isConnected){dirty=false;await workspacePage(section)}},'primary'),button('Отмена изменений',()=>{input.value=JSON.stringify(rows,null,2);dirty=false}));view.replaceChildren(box);return
+ }
+ const save=button('Сохранить секцию',async()=>{if(!dirty||editing||busy)return;const result=await submit(rows);if(result&&view.isConnected){dirty=false;await workspacePage(section)}},'primary');
+ const status=create('p','','muted');
+ const top=create('div',undefined,'toolbar');
+ top.append(button(section==='outbounds'?'+ Outbound':'+ Балансировщик',()=>edit(-1),'primary'),button('Проверить секцию',()=>submit(rows,true)),save,button('Отмена изменений',()=>{rows=JSON.parse(JSON.stringify(data[section]));dirty=false;draw()}));
+ box.append(top,status,list);
+ if(section==='balancers')box.append(create('p','Стратегии leastPing/leastLoad требуют observatory или burstObservatory в полном конфиге Xray. Наличие: '+(data.observatory||data.burstObservatory?'да':'нет')+'.','muted'));
+ function protectedRow(item,i){return section==='outbounds'&&(i===0||/^mollray-(split|egress)-/.test(item.tag||''))}
+ function draw(){
+ list.replaceChildren();save.disabled=!dirty;status.textContent=rows.length+' записей'+(dirty?' · Не сохранено':' · Сохранено');
+ const table=create('table',undefined,'routing-table'),head=create('tr');for(const col of ['Тег','Тип / стратегия','Действия'])head.append(create('th',col));table.append(head);
+ rows.forEach((item,i)=>{
+ const tr=create('tr'),actions=create('td'),guard=protectedRow(item,i);
+ tr.append(create('td',item.tag||'—'),create('td',section==='outbounds'?item.protocol||'—':item.strategy?.type||'random'));
+ actions.append(button(guard?'Просмотр':'Правка JSON',()=>edit(i)));
+ if(!guard)actions.append(button('Удалить',()=>{rows.splice(i,1);dirty=true;draw()},'danger'));
+ tr.append(actions);table.append(tr)
+ });list.append(table);
+ }
+ function edit(i){
+ if(busy||editing)return;editing=true;box.hidden=true;form.hidden=false;form.replaceChildren(create('h2',i<0?'Создать запись':'Редактировать '+(rows[i].tag||'JSON')));
+ const initial=i<0?(section==='outbounds'?{tag:'outbound-'+(rows.length+1),protocol:'freedom',settings:{}}:{tag:'balancer-'+(rows.length+1),selector:[data.outbounds.find(x=>x.tag)?.tag||'direct'],strategy:{type:'random'}}):rows[i];
+ const input=create('textarea',undefined,'editor');input.value=JSON.stringify(initial,null,2);input.spellcheck=false;input.readOnly=i>=0&&protectedRow(rows[i],i);
+ const end=create('div',undefined,'toolbar');const close=()=>{editing=false;form.hidden=true;box.hidden=false};
+ if(!input.readOnly)end.append(button('Готово',()=>{try{const item=JSON.parse(input.value);if(!item||typeof item!=='object'||Array.isArray(item))throw Error('Нужен JSON-объект.');if(i<0)rows.push(item);else rows[i]=item;dirty=true;close();draw()}catch(e){flash(e.message,true)}},'primary'));
+ end.append(button('Закрыть',close));form.append(input,end);form.scrollIntoView({block:'start'})
+ }
+ draw();form.hidden=true;view.replaceChildren(box,form);
+ }catch(e){if(view.isConnected)view.replaceChildren(create('p',e.message,'notice'))}
+}
 async function routingPage(){
  const view=root();
  try{
@@ -906,9 +958,11 @@ async function routingPage(){
  const direct='mollray-split-direct',block='mollray-split-block',psiphon='mollray-egress-psiphon';
  const targets=new Map([[direct,'Напрямую (Freedom)'],[block,'Блокировать (Blackhole)']]);
  for(const x of data.targets||[])targets.set(x.tag,x.tag===psiphon?'Psiphon (SOCKS)':x.tag+' · '+x.protocol);
+ for(const tag of data.balancers||[])targets.set('balancer:'+tag,'Балансировщик · '+tag);
  const label=t=>targets.get(t)||t+' (недоступен)';
+ const ruleTarget=r=>r.balancerTag?'balancer:'+r.balancerTag:r.outboundTag;
  const status=create('p','','muted');
- box.append(button('Персональные маршруты',()=>selectPage('profiles'),'primary'),create('h2','Раздельная маршрутизация'),create('p','Правила проверяются сверху вниз. Первое совпадение определяет исходящий маршрут. Внутри одного правила разные поля объединяются условием И, значения одного поля — ИЛИ.','muted'));
+ routingTabs(box,'routing');box.append(create('h2','Серверные правила'),create('p','Правила проверяются сверху вниз. Первое совпадение определяет исходящий маршрут. Внутри одного правила разные поля объединяются условием И, значения одного поля — ИЛИ.','muted'));
  const d=data.default||{};
  box.append(create('p','По умолчанию: '+(d.tag||'без тега')+' · '+(d.protocol||'freedom')+'. Этот маршрут не изменяется.','notice'));
  const strategy=field(box,'Стратегия доменов',data.domainStrategy||'AsIs',['AsIs','IPIfNonMatch','IPOnDemand']);
@@ -924,6 +978,7 @@ async function routingPage(){
  if(data.dnsRule||data.psiphonFallback)box.append(create('p','Активные управляемые маршруты: '+[data.dnsRule?'DNS':null,data.psiphonFallback?'Psiphon по inbound':null].filter(Boolean).join(', '),'muted'));
  if(!targets.has(psiphon))box.append(create('p','Psiphon пока не доступен для выбора. Проверить его можно в DNS / Psiphon.','small muted'));
  const add=button('+ Добавить правило',()=>edit(-1),'primary');
+ const search=field(box,'Поиск правил','');search.oninput=()=>draw();
  box.append(add,button('Пресет: только домены Telegram',()=>telegramPreset()),status,list,controls);
  const payload=()=>({revision:data.revision,rules:rows,domainStrategy:strategy.value});
  const validate=button('Проверить правила',()=>act(()=>request('routing/validate','POST',payload())));
@@ -939,19 +994,21 @@ async function routingPage(){
  status.textContent=rows.length+' правил'+(dirty?' · Есть несохранённые изменения':' · Сохранено на VPS');
  save.disabled=!dirty;cancel.disabled=!dirty;list.replaceChildren();
  if(!rows.length){list.append(create('p','Правил пока нет.','muted'));return}
+ const table=create('table',undefined,'routing-table'),head=create('tr');for(const col of ['Приоритет / маршрут','Условия','Действия'])head.append(create('th',col));table.append(head);
  rows.forEach((rule,i)=>{
- const card=create('article',undefined,'routing-rule');
- const heading=create('div',undefined,'routing-rule-heading');heading.append(create('strong',(i+1)+'. '+label(rule.outboundTag)));
- const actions=create('div',undefined,'toolbar');
+ if(search.value.trim()&&!JSON.stringify(rule).toLowerCase().includes(search.value.trim().toLowerCase())&&!label(ruleTarget(rule)).toLowerCase().includes(search.value.trim().toLowerCase()))return;
+ const card=create('tr',undefined,'routing-rule');
+ const heading=create('td',undefined,'routing-rule-heading');heading.append(create('strong',(i+1)+'. '+label(ruleTarget(rule))));if(rule.comment)heading.append(create('p',rule.comment,'muted'));
+ const actions=create('td',undefined,'routing-actions');
  const up=button('↑',()=>move(i,-1));up.title='Выше';up.disabled=i===0;
  const down=button('↓',()=>move(i,1));down.title='Ниже';down.disabled=i===rows.length-1;
  actions.append(up,down,button('Правка',()=>edit(i)),button('Копия',()=>{rows.splice(i+1,0,clone(rule));dirty=true;draw()}),button('Удалить',()=>{rows.splice(i,1);dirty=true;draw()},'danger'));
- const conditions=create('div',undefined,'routing-conditions');
- for(const [key,name] of [['domain','Домены'],['ip','IP'],['port','Порты'],['network','Сеть'],['inboundTag','Inbound']]){
+ const conditions=create('td',undefined,'routing-conditions');
+ for(const [key,name] of [['domain','Домены'],['ip','IP'],['port','Порты'],['network','Сеть'],['inboundTag','Inbound'],['sourceIP','IP источника'],['sourcePort','Порт источника'],['user','Пользователи'],['protocol','Протоколы']]){
  const value=rule[key];if(value?.length)conditions.append(create('p',name+': '+(Array.isArray(value)?value.join(', '):value)));
  }
- card.append(heading,conditions,actions);list.append(card);
- });
+ card.append(heading,conditions,actions);table.append(card);
+ });list.append(table);
  }
  function telegramPreset(){
  if(editing||busy)return;
@@ -972,8 +1029,9 @@ async function routingPage(){
  if(editing||busy)return;editing=true;box.hidden=true;form.hidden=false;form.replaceChildren();
  const old=rows[i]||{},grid=create('div',undefined,'grid2');
  form.append(create('h2',i<0?'Новое правило':'Правило '+(i+1)),grid);
- const choices=[...targets.keys()];if(old.outboundTag&&!choices.includes(old.outboundTag))choices.push(old.outboundTag);
- const target=field(grid,'Исходящий маршрут',old.outboundTag||direct,choices);
+ const existing=ruleTarget(old);const choices=[...targets.keys()];if(existing&&!choices.includes(existing))choices.push(existing);
+ const target=field(grid,'Исходящий маршрут',existing||direct,choices);
+ const comment=field(grid,'Описание правила',old.comment||'');
  for(const o of target.options)o.textContent=label(o.value);
  const network=field(grid,'Сеть',old.network||'',['','tcp','udp','tcp,udp']);
  network.options[0].textContent='Любая (без условия)';
@@ -986,6 +1044,12 @@ async function routingPage(){
  }
  const domains=lines('Домены (по одному на строку)',old.domain,'example.com\nfull:example.org');
  const ips=lines('IP / CIDR (по одному на строку)',old.ip,'192.0.2.0/24\n2001:db8::/32');
+ const advanced=create('details');advanced.append(create('summary','Дополнительные условия'));
+ const sourcePort=field(advanced,'Порт источника',old.sourcePort||'');
+ const source=field(advanced,'IP источника',(old.sourceIP||[]).join(', '));
+ const users=field(advanced,'Email пользователей',(old.user||[]).join(', '));
+ const sniff=field(advanced,'Протоколы sniffing',(old.protocol||[]).join(', '));sniff.placeholder='http,tls,quic,bittorrent';
+ form.append(advanced);
  form.append(create('p','Обычный домен включает его поддомены. Для точного имени используйте full:, для подстроки keyword:. Доменные правила работают только если Xray знает имя назначения. Psiphon — только TCP; UDP обрабатывается следующими правилами. GeoSite/GeoIP требуют соответствующих файлов ядра.','small muted'));
  const picker=create('fieldset'),checks=create('div',undefined,'subscription-checks'),selected=[];
  picker.append(create('legend','Входящие подключения'),create('p','Ничего не выбрано — все inbound.','small muted'));
@@ -999,9 +1063,13 @@ async function routingPage(){
  const close=()=>{editing=false;form.hidden=true;box.hidden=false;box.scrollIntoView({block:'start'})};
  const split=x=>x.value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
  end.append(button('Готово',()=>{
- const row={outboundTag:target.value};const d=split(domains),p=split(ips),tags=selected.filter(c=>c.checked).map(c=>c.value);
+ const row=target.value.startsWith('balancer:')?{balancerTag:target.value.slice(9)}:{outboundTag:target.value};const d=split(domains),p=split(ips),tags=selected.filter(c=>c.checked).map(c=>c.value);
+ const csv=x=>x.value.split(',').map(v=>v.trim()).filter(Boolean);
+ for(const [key,input] of [['sourceIP',source],['user',users],['protocol',sniff]]){const values=csv(input);if(values.length)row[key]=values}
+ if(sourcePort.value.trim())row.sourcePort=sourcePort.value.trim();
  if(d.length)row.domain=d;if(p.length)row.ip=p;if(ports.value.trim())row.port=ports.value.trim();if(network.value)row.network=network.value;if(tags.length)row.inboundTag=tags;
  if(Object.keys(row).length===1){flash('Укажите хотя бы одно условие.',true);return}
+ if(comment.value.trim())row.comment=comment.value.trim();
  if(i<0)rows.push(row);else rows[i]=row;
  dirty=true;close();draw();
  },'primary'),button('Отмена',close));
