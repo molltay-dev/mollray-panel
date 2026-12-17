@@ -168,6 +168,7 @@ class NativeIntegrationTest(unittest.TestCase):
             old.pop('profile')
             file.write_text(native.awg_render(old))
             with patch.object(native,'AWG_CONFIG',file),\
+                 patch.object(native,'package_installed',return_value=True),\
                  patch.object(native,'read_state',return_value=old),\
                  patch.object(native,'awg_tools_ready'),\
                  patch.object(native,'system_active',return_value=True),\
