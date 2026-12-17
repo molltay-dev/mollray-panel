@@ -1,6 +1,6 @@
 'use strict';
 let leaveGuard=null;
-const routes={overview:'Обзор',inbounds:'Подключения',subscriptions:'Подписки',updates:'Обновления',components:'Дополнительные компоненты',telemt:'Telegram Proxy',integrations:'WEB Proxy',egress:'DNS',psiphon:'Psiphon',routing:'Маршрутизация',profiles:'Персональные маршруты',xray:'Xray JSON',services:'Службы',website:'Сайт Nginx',logs:'Журналы',about:'О проекте'};
+const routes={overview:'Обзор',inbounds:'Подключения',vpn:'VPN-протоколы',subscriptions:'Подписки',updates:'Обновления',components:'Дополнительные компоненты',telemt:'Telegram Proxy',integrations:'WEB Proxy',egress:'DNS',psiphon:'Psiphon',routing:'Маршрутизация',outbounds:'Исходящие соединения',balancers:'Балансировщики',routingJson:'Routing JSON',profiles:'Персональные маршруты',xray:'Xray JSON',services:'Службы',website:'Сайт Nginx',logs:'Журналы',about:'О проекте'};
 const names={nginx:'Nginx',xray:'Xray Core',telemt:'Telemt','mollray-panel':'mollray UI','mollray-agent':'Локальный агент','certbot.timer':'Certbot / таймер'};
 const $=id=>document.getElementById(id);
 const create=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n};
@@ -14,7 +14,7 @@ async function act(fn,success){if(busy)return;busy=true;clearFlash();try{const r
 function loading(){return create('p','Загрузка данных с VPS…','muted')}
 function root(){const view=create('div');view.append(loading());$('view').replaceChildren(view);return view}
 function selectPage(next){if(busy||!routes[next])return;if(leaveGuard&&!leaveGuard())return;leaveGuard=null;page=next;clearFlash();render()}
-function navigation(){const nav=$('nav');nav.replaceChildren();for(const [key,label] of Object.entries(routes)){if(['xray','telemt','integrations','egress','psiphon','profiles'].includes(key))continue;nav.append(button(label,()=>selectPage(key),page===key||(page==='xray'&&key==='inbounds')||(key==='components'&&['telemt','integrations','egress','psiphon'].includes(page))||(key==='routing'&&page==='profiles')?'active':''))}}
+function navigation(){const nav=$('nav');nav.replaceChildren();for(const [key,label] of Object.entries(routes)){if(['xray','vpn','telemt','integrations','egress','psiphon','profiles','outbounds','balancers','routingJson'].includes(key))continue;nav.append(button(label,()=>selectPage(key),page===key||(['xray','vpn'].includes(page)&&key==='inbounds')||(key==='components'&&['telemt','integrations','egress','psiphon'].includes(page))||(key==='routing'&&['profiles','outbounds','balancers','routingJson'].includes(page))?'active':''))}}
 function bytes(value){
  if(!Number.isFinite(value))return '—';
  let i=0,n=value;const units=['Б','КиБ','МиБ','ГиБ','ТиБ'];
@@ -111,7 +111,7 @@ async function services(){const view=root();try{const data=await request('status
 async function website(){const view=root();try{const data=await request('site');const box=create('section',undefined,'box');box.append(create('div','Nginx / статический сайт','tag'),create('h2','Редактор index.html'),create('p','Редактируется только /var/www/mollray/index.html. Системная конфигурация Nginx из браузера пока недоступна.','muted'));const editor=create('textarea',undefined,'editor');editor.value=data.content;editor.spellcheck=false;const controls=create('div',undefined,'toolbar');controls.append(button('Проверить Nginx',()=>act(()=>request('nginx/test','POST',{}))),button('Сохранить HTML',async()=>{await act(()=>request('site/save','POST',{content:editor.value}))},'primary'));box.append(editor,controls);view.replaceChildren(box)}catch(error){view.replaceChildren(create('div',error.message,'notice'))}}
 async function logs(){const view=root();const box=create('section',undefined,'box');const controls=create('div',undefined,'toolbar');const select=create('select');for(const s of ['nginx','xray','telemt','mollray-panel','mollray-agent']){const opt=create('option',s);opt.value=s;select.append(opt)}const output=create('pre','', 'log');const refresh=async()=>{output.textContent='Получение журнала…';try{const result=await request('logs?service='+encodeURIComponent(select.value));output.textContent=result.content||'Журнал пуст.'}catch(error){output.textContent=error.message}};controls.append(select,button('↻ Обновить журнал',refresh));select.onchange=refresh;box.append(create('h2','Журналы сервисов'),create('p','Последние 75 строк. Секреты могут встречаться в журналах сторонних сервисов — не публикуйте их.','muted'),controls,output);view.replaceChildren(box);await refresh()}
 function about(){const view=$('view');const box=create('section',undefined,'box');box.append(create('h2','Developer MVP'),create('p','Этот выпуск обеспечивает реальные статусы, управление разрешёнными службами, редактирование Xray JSON и HTML сайта, диагностику Nginx и просмотр журналов.','muted'),create('p','Developer v0.5: подписки, мастер REALITY, метрики сервера и обновления панели. WireGuard/AmneziaWG, DNS, маршрутизация, мультихопы и multi-VPS пока не реализованы.','muted'),create('p','Безопасность: веб-процесс работает без root, операции выполняет ограниченный агент через локальный Unix-сокет. Панель доступна только после входа.','muted'));view.replaceChildren(box)}
-async function render(){navigation();$('title').textContent=routes[page];const current=page;switch(current){case 'overview':return overview();case 'inbounds':return inbounds();case 'subscriptions':return subscriptionPage();case 'updates':return updatePage();case 'components':return componentsPage();case 'telemt':return telegramPage();case 'integrations':return integrationsPage();case 'egress':return egressPage('dns');case 'psiphon':return egressPage('psiphon');case 'routing':return routingPage();case 'profiles':return profilesPage();case 'xray':return xray();case 'services':return services();case 'website':return website();case 'logs':return logs();default:return about()}}
+async function render(){navigation();$('title').textContent=routes[page];const current=page;switch(current){case 'overview':return overview();case 'inbounds':return inbounds();case 'vpn':return vpnPage();case 'subscriptions':return subscriptionPage();case 'updates':return updatePage();case 'components':return componentsPage();case 'telemt':return telegramPage();case 'integrations':return integrationsPage();case 'egress':return egressPage('dns');case 'psiphon':return egressPage('psiphon');case 'routing':return routingPage();case 'outbounds':return workspacePage('outbounds');case 'balancers':return workspacePage('balancers');case 'routingJson':return workspacePage('routing');case 'profiles':return profilesPage();case 'xray':return xray();case 'services':return services();case 'website':return website();case 'logs':return logs();default:return about()}}
 $('refresh').onclick=()=>{if(busy)return;if(leaveGuard&&!leaveGuard())return;leaveGuard=null;render()};(async()=>{try{const res=await request('session');csrf=res.csrf;await render()}catch(error){flash(error.message,true)}})();
 
 function field(parent,label,value='',options=null,type='text'){
@@ -288,6 +288,93 @@ async function updatePage(){
  await poll();
 }
 
+async function vpnPage(){
+ const view=root();
+ const labels={wireguard:'WireGuard · Xray', 'outline-compatible':'Shadowsocks · совместимый с Outline', openvpn:'OpenVPN',amneziawg:'AmneziaWG',trusttunnel:'TrustTunnel',outline:'Outline Server · официальный API'};
+ const descriptions={
+ wireguard:'Входящий WireGuard в Xray. Маршрутизация ядра работает для его трафика; системный TUN и изменение firewall не нужны.',
+ 'outline-compatible':'Совместимый с приложением Outline ключ ss://, обслуживаемый Xray, а не официальным Outline Server.',
+ openvpn:'Отдельная служба, собственный CA, индивидуальные сертификаты, TLS Crypt v2, AEAD и CRL. На этом этапе — частная сеть 10.78.0.0/24, без автоматического интернет-шлюза.',
+ amneziawg:'Отдельный интерфейс awg-quick, частная сеть 10.79.0.0/24. Нужен совместимый пакет и модуль/реализация ядра; параметры специальных версий AWG пока не настраиваются.',
+ trusttunnel:'Отдельная служба HTTPS/HTTP2, сертификат существующего домена, собственные учётные записи, доступ к приватной сети сервера отключён.',
+ outline:'Управление уже установленным Outline Server через локальный HTTPS API с проверкой SHA256 сертификата. Автоматической установки shadowbox нет.'
+ };
+ try{
+ const data=await request('vpn');if(!view.isConnected)return;
+ const header=create('section',undefined,'box'),results=create('section',undefined,'box');results.hidden=true;
+ header.append(button('← Подключения',()=>selectPage('inbounds')),create('h2','VPN-протоколы'),create('p','Отдельные движки и клиенты. Операции сохраняются сразу. Порты и firewall хостинга контролируются отдельно; активная служба не гарантирует передачу трафика.','muted'));
+ const pages=create('div',undefined,'toolbar');
+ const kinds=['wireguard','outline-compatible','openvpn','amneziawg','trusttunnel','outline'];
+ let selected='wireguard';
+ const body=create('section',undefined,'box vpn-engine');
+ function showExport(value){
+ if(!value?.content)return;
+ results.hidden=false;results.replaceChildren(create('h2',value.filename||'Ключ доступа'),create('p',value.once?'Сохраните сейчас: приватный ключ не хранится на сервере.':'Секрет доступа — не публикуйте.','notice'));
+ const text=create('textarea',undefined,'editor');text.readOnly=true;text.value=value.content;
+ const bar=create('div',undefined,'toolbar');bar.append(button('Копировать',()=>navigator.clipboard.writeText(text.value).catch(e=>flash(e.message,true))));
+ if(value.filename)bar.append(button('Скачать конфиг',()=>{const url=URL.createObjectURL(new Blob([text.value],{type:'text/plain'}));const a=create('a');a.href=url;a.download=value.filename;a.click();setTimeout(()=>URL.revokeObjectURL(url),2000)},'primary'));
+ bar.append(button('Закрыть',()=>{results.replaceChildren();results.hidden=true}));results.append(text,bar);results.scrollIntoView({block:'start'})
+ }
+ let snapshot=data;
+ async function operate(kind,operation,extra={}){
+ const result=await act(()=>request('vpn/action','POST',{kind,operation,revision:snapshot.revision,...extra}));
+ if(!result||!view.isConnected)return;
+ if(result.export)showExport(result.export);
+ try{snapshot=await request('vpn');if(view.isConnected)draw()}catch(e){flash('Операция завершена, перечитать состояние не удалось: '+e.message,true)}
+ }
+ function clientForm(parent,kind,operation,tag,withPort=false){
+ const form=create('fieldset');form.append(create('legend',withPort?'Создать экземпляр и первого клиента':'Новый клиент'));
+ const name=field(form,'Имя клиента','');
+ const port=withPort?field(form,'Порт',({wireguard:51820,'outline-compatible':8388,openvpn:1194,amneziawg:51821,trusttunnel:24443})[kind],null,'number'):null;
+ if(port){port.min='1024';port.max='65535'}
+ form.append(button(withPort?'Создать экземпляр':'Добавить клиента',()=>{
+ const extra={name:name.value.trim()};if(tag)extra.tag=tag;if(port)extra.port=Number(port.value);
+ if(!extra.name){flash('Введите имя клиента.',true);return}
+ operate(kind,operation,extra)
+ },'primary'));parent.append(form)
+ }
+ function clients(parent,kind,rows,tag){
+ const table=create('table',undefined,'vpn-client-table'),head=create('tr');
+ for(const label of ['Клиент','Адрес / срок','Действия'])head.append(create('th',label));table.append(head);
+ for(const row of rows||[]){
+ const tr=create('tr'),actions=create('td'),name=row.id??row.name;
+ tr.append(create('td',row.label?row.label+' · '+name:name),create('td',[row.address,row.expires,row.port].filter(Boolean).join(' · ')||'—'));
+ if(['outline-compatible','outline','trusttunnel'].includes(kind))actions.append(button('Ключ',()=>operate(kind,kind==='outline'?'export':'export_peer',{name,...(tag?{tag}:{})})));
+ actions.append(button('Отозвать',()=>operate(kind,kind==='outline'?'revoke':'revoke_peer',{name,...(tag?{tag}:{})}),'danger'));tr.append(actions);table.append(tr)
+ }
+ if(rows?.length)parent.append(table);else parent.append(create('p','Клиентов пока нет.','muted'));
+ }
+ function draw(){
+ pages.replaceChildren();for(const kind of kinds)pages.append(button(labels[kind],()=>{selected=kind;draw()},kind===selected?'primary':''));
+ body.replaceChildren(create('h2',labels[selected]),create('p',descriptions[selected],'muted'));
+ if(['wireguard','outline-compatible'].includes(selected)){
+ for(const instance of (snapshot.xray||[]).filter(x=>x.kind===selected)){
+ const card=create('article',undefined,'box');card.append(create('h3',instance.tag+' · '+instance.port));
+ clients(card,selected,instance.clients,instance.tag);clientForm(card,selected,'add_peer',instance.tag);
+ card.append(button('Удалить экземпляр',()=>operate(selected,'delete',{tag:instance.tag}),'danger'));body.append(card)
+ }
+ clientForm(body,selected,'create',null,true);return
+ }
+ const info=(snapshot.native||[]).find(x=>x.kind===selected)||{};
+ if(selected==='outline'){
+ body.append(create('p',info.active?'API подключён':info.configured?'API недоступен':'Не подключён',info.active?'pill up':'pill down'));
+ if(info.error)body.append(create('p',info.error,'notice'));
+ const panel=create('fieldset'),url=field(panel,'apiUrl',''),pin=field(panel,'certSha256','');url.type='password';url.autocomplete='off';
+ panel.append(button('Подключить локальный Outline',()=>operate('outline','configure',{url:url.value.trim(),fingerprint:pin.value.trim()}),'primary'));body.append(panel);
+ if(info.active){clients(body,selected,info.clients);clientForm(body,selected,'create')};return
+ }
+ body.append(create('p',info.active?'Служба активна':info.configured?'Настроена, остановлена':info.installed?'Движок установлен':'Движок не установлен',info.active?'pill up':'pill down'));
+ if(info.install?.message)body.append(create('p',info.install.message,info.install.state==='failed'?'notice':'muted'));
+ if(!info.installed)body.append(button('Установить движок',()=>operate(selected,'install'),'primary'));
+ if(info.installed&&!info.configured)clientForm(body,selected,'create',null,true);
+ if(info.configured){
+ body.append(create('p','Порт: '+info.port),button(info.active?'Остановить службу':'Запустить службу',()=>operate(selected,info.active?'stop':'start')));
+ clients(body,selected,info.clients);clientForm(body,selected,'add_peer')
+ }
+ }
+ header.append(pages);view.replaceChildren(header,results,body);draw()
+ }catch(e){if(view.isConnected)view.replaceChildren(create('p',e.message,'notice'))}
+}
 async function inbounds(){
  const view=root();
  try{
@@ -302,7 +389,7 @@ async function inbounds(){
  const box=create('section',undefined,'box'),list=create('div'),form=create('section',undefined,'box inbound-form');
  const summary=create('p','','muted');
  const top=create('div',undefined,'toolbar inbound-toolbar');
- top.append(button('+ Добавить inbound',()=>edit(-1),'primary'),button('+ Inbound JSON',()=>editJson(-1)),button('Полный config.json',()=>selectPage('xray')));
+ top.append(button('+ Добавить inbound',()=>edit(-1),'primary'),button('VPN-протоколы',()=>selectPage('vpn')),button('+ Inbound JSON',()=>editJson(-1)),button('Полный config.json',()=>selectPage('xray')));
  box.append(top,summary);
  const outboundNotice=create('p','В конфигурации отсутствовал исходящий маршрут. При следующем сохранении будет добавлен direct (freedom).','notice');
  if(missingOutbound)box.append(outboundNotice);
@@ -350,14 +437,17 @@ async function inbounds(){
  const thead=create('thead');thead.append(head);table.append(thead);
  const body=create('tbody');
  config.inbounds.forEach((v,i)=>{
- const row=create('tr'),st=v.streamSettings||{},clients=v.settings?.clients||v.settings?.users||v.settings?.accounts||[];
+ const row=create('tr'),st=v.streamSettings||{},clients=v.settings?.clients||v.settings?.users||v.settings?.accounts||v.settings?.peers||[];
  const name=create('td',undefined,'connection-name');
  name.append(create('strong',v.tag||'—'));
  const badge=create('span',String(clients.length),'client-count');badge.title='Количество клиентов';badge.setAttribute('aria-label','Клиентов: '+clients.length);name.append(badge);row.append(name);
- for(const [label,value] of [['Протокол',v.protocol],['Порт',v.port],['Транспорт',st.network||'tcp'],['Защита',st.security||'none']]){
+ for(const [label,value] of [['Протокол',v.protocol],['Порт',v.port],['Транспорт',v.protocol==='wireguard'?'udp':st.network||'tcp'],['Защита',st.security||'none']]){
  const cell=create('td',String(value??'—'));cell.dataset.label=label;row.append(cell)
  }
  const actions=create('td',undefined,'connection-actions');
+ if(/^mollray-vpn-(wg|ss)-[0-9a-f]{12}$/.test(v.tag||'')||v.protocol==='wireguard'){
+ actions.append(button('VPN-протоколы',()=>selectPage('vpn')),button('JSON',()=>editJson(i)));row.append(actions);body.append(row);return;
+ }
  actions.append(button('Правка',()=>edit(i)),button('JSON',()=>editJson(i)),button('Ссылки',()=>showLinks(v)),button('Копия',()=>{
  if(busy||editing||saving||stale)return;const copy=clone(v);let n=1;while(config.inbounds.some(x=>x.tag===(v.tag||'inbound')+'-copy-'+n))n++;
  copy.tag=(v.tag||'inbound')+'-copy-'+n;for(const key of ['clients','users','accounts'])if(Array.isArray(copy.settings?.[key]))copy.settings[key]=[];edit(-1,copy)
