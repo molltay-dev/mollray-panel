@@ -294,6 +294,37 @@ class DeploymentTests(unittest.TestCase):
             argv=command.call_args.args[0]
             self.assertEqual(argv[-3:],['/usr/bin/python3','/opt/mollray/updater.py',sha])
             self.assertIn('--no-block',argv)
+    def test_update_shell_restores_system_path_for_old_worker(self):
+        import subprocess
+        import os
+        import shutil
+        script=(Path(__file__).resolve().parents[1]/'update.sh').read_text()
+        # Run the actual shell initialization, but never touch the installed VPS.
+        startup,marker,_=script.partition('umask 077')
+        self.assertTrue(marker)
+        env={'PATH':'/usr/bin:/bin','HOME':'/nonexistent','LANG':'C.UTF-8'}
+        result=subprocess.run(['/bin/bash','-c',startup+'\nprintf "%s" "$PATH"'],env=env,check=True,capture_output=True,text=True)
+        path=result.stdout
+        self.assertIn('/usr/sbin',path.split(':'))
+        self.assertIn('/sbin',path.split(':'))
+        self.assertTrue(all(os.path.isabs(p) for p in path.split(':')))
+        if Path('/usr/sbin/nginx').is_file():
+            self.assertEqual(shutil.which('nginx',path=path),'/usr/sbin/nginx')
+    def test_update_worker_supplies_admin_path_and_reports_exit_code(self):
+        import subprocess
+        sha='a'*40
+        def command(argv,**kwargs):
+            if argv[0]=='git':
+                return subprocess.CompletedProcess(argv,0,stdout=sha if 'rev-parse' in argv else '',stderr='')
+            self.assertEqual(argv,['/bin/bash','update.sh'])
+            self.assertIn('/usr/sbin',kwargs['env']['PATH'].split(':'))
+            self.assertEqual(kwargs['env']['MOLLRAY_UPDATE_COMMIT'],sha)
+            return subprocess.CompletedProcess(argv,127)
+        with patch.object(updater,'check',return_value={'latest':sha,'installable':True}),patch.object(updater,'write_state') as state,patch.object(updater.subprocess,'run',side_effect=command):
+            with self.assertRaisesRegex(updater.UpdateError,'127'):
+                updater.worker(sha)
+            self.assertEqual(state.call_args.args[0]['state'],'failed')
+            self.assertIn('127',state.call_args.args[0]['message'])
     def test_metrics_actual_linux_fields(self):
         sample=metrics.sample()
         self.assertGreater(sample['memory']['total'],0)

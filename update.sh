@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 # Transactional upgrade of an installed developer panel; no proxy core changes.
 set -Eeuo pipefail
+# A previous in-panel updater starts this script with PATH=/usr/bin:/bin.
+# Restore a fixed trusted system PATH before looking up nginx or other admin tools.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin
 umask 077
+trap 'rc=$?; printf "Ошибка update.sh: строка %s, код %s\n" "$LINENO" "$rc" >&2' ERR
 cd -- "$(dirname -- "$0")"
 [[ $EUID -eq 0 ]] || { echo 'Запустите от root.' >&2; exit 1; }
 [[ -f /etc/mollray/panel.env && -d /opt/mollray/frontend ]] || { echo 'Панель не установлена.' >&2; exit 1; }
-command -v node >/dev/null && command -v git >/dev/null || { echo 'Нужны git и nodejs (apt install git nodejs).' >&2; exit 1; }
+for tool in node git nginx python3 systemctl flock; do
+    command -v "$tool" >/dev/null || { echo "Не найдена необходимая команда: $tool" >&2; exit 1; }
+done
 python3 -c 'import cryptography, qrcode' || { echo 'Нужны python3-cryptography и python3-qrcode.' >&2; exit 1; }
 COMMIT=$(git rev-parse HEAD)
 [[ $COMMIT =~ ^[0-9a-f]{40}$ ]] || exit 1

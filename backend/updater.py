@@ -106,7 +106,7 @@ def worker(expected):
         write_state({'state':state,'sha':expected,'updated':time.time(),'message':message})
     record('running','Загрузка проверенного коммита.')
     # Ignore machine/global git config, credential helpers, hooks and user aliases.
-    env={'PATH':'/usr/bin:/bin','HOME':'/nonexistent','LANG':'C.UTF-8',
+    env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin','HOME':'/nonexistent','LANG':'C.UTF-8',
          'GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':'/dev/null','GIT_TERMINAL_PROMPT':'0'}
     try:
         # Re-check trusted branch and CI immediately before installing code as root.
@@ -125,7 +125,7 @@ def worker(expected):
             record('running','Проверки, резервная копия и установка.')
             result=subprocess.run(['/bin/bash','update.sh'],cwd=directory,env={**env,'MOLLRAY_UPDATE_COMMIT':expected},timeout=420)
             if result.returncode:
-                raise UpdateError('Скрипт обновления завершился ошибкой. Проверьте журнал; при сбое после установки предусмотрен откат.')
+                raise UpdateError(f'Скрипт обновления завершился с кодом {result.returncode}. Подробности: journalctl -u mollray-update.service -n 100 --no-pager. При сбое после установки предусмотрен откат.')
             if installed_commit()!=expected:
                 raise UpdateError('Проверка установленного SHA не пройдена.')
         record('success','Обновление успешно установлено.')
