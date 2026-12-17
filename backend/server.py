@@ -16,6 +16,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import urllib.error
 import metrics
 import subscriptions
 
@@ -67,13 +68,32 @@ def encrypted_subscription(request):
     if provider=='incy':
         from incy_link_encoder import encrypt_link
         return {'ok':True,'link':encrypt_link(url,name=record['name'])}
+    if provider=='happ4':
+        # Official, deprecated RSA-4096 format; local fallback, never mislabeled as crypt5.
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+        public=serialization.load_pem_public_key(b"""-----BEGIN PUBLIC KEY-----
+MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAlBetA0wjbaj+h7oJ/d/h
+pNrXvAcuhOdFGEFcfCxSWyLzWk4SAQ05gtaEGZyetTax2uqagi9HT6lapUSUe2S8
+nMLJf5K+LEs9TYrhhBdx/B0BGahA+lPJa7nUwp7WfUmSF4hir+xka5ApHjzkAQn6
+cdG6FKtSPgq1rYRPd1jRf2maEHwiP/e/jqdXLPP0SFBjWTMt/joUDgE7v/IGGB0L
+Q7mGPAlgmxwUHVqP4bJnZ//5sNLxWMjtYHOYjaV+lixNSfhFM3MdBndjpkmgSfmg
+D5uYQYDL29TDk6Eu+xetUEqry8ySPjUbNWdDXCglQWMxDGjaqYXMWgxBA1UKjUBW
+wbgr5yKTJ7mTqhlYEC9D5V/LOnKd6pTSvaMxkHXwk8hBWvUNWAxzAf5JZ7EVE3jt
+0j682+/hnmL/hymUE44yMG1gCcWvSpB3BTlKoMnl4yrTakmdkbASeFRkN3iMRewa
+IenvMhzJh1fq7xwX94otdd5eLB2vRFavrnhOcN2JJAkKTnx9dwQwFpGEkg+8U613
+Zb/Zq+kK2hSIhphY172Uvs8X2Qp2ac9UoTPM71tURsA9IvPNvUwSIo/aKlX5KE3I
+VE0tje7twWXL5Gb1sfcXRzsCAwEAAQ==
+-----END PUBLIC KEY-----""")
+        encrypted=public.encrypt(url.encode('utf-8'),padding.PKCS1v15())
+        return {'ok':True,'link':'happ://crypt4/'+base64.b64encode(encrypted).decode('ascii')}
     if provider!='happ' or request.get('consent') is not True:
         raise ValueError('Для Happ нужно подтвердить передачу URL официальному сервису.')
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self,*args,**kwargs):
             return None
     req=urllib.request.Request('https://crypto.happ.su/api-v2.php',
-        data=json.dumps({'url':url}).encode(),headers={'Content-Type':'application/json','User-Agent':'MollRay'},method='POST')
+        data=json.dumps({'url':url}).encode(),headers={'Content-Type':'application/json','Accept':'application/json, text/plain, */*','User-Agent':'MollRay/0.6'},method='POST')
     try:
         # Only the selected public subscription URL is sent; never keys or admin URL.
         with urllib.request.build_opener(NoRedirect()).open(req,timeout=12) as response:
@@ -91,10 +111,13 @@ def encrypted_subscription(request):
             elif isinstance(value,list):
                 for v in value: yield from links(v)
         link=next(links(data),None)
-        if not link: raise ValueError()
+        if not link:
+            raise ValueError('Happ вернул ответ без crypt5. Можно выбрать локальный crypt4.')
         return {'ok':True,'link':link}
-    except (OSError,ValueError,RecursionError) as error:
-        raise ValueError('Сервис Happ не вернул корректную crypt5-ссылку.') from error
+    except urllib.error.HTTPError as error:
+        raise ValueError(f'Happ API: HTTP {error.code}. Можно выбрать локальный crypt4.') from error
+    except (OSError,RecursionError) as error:
+        raise ValueError('Happ API недоступен: '+type(error).__name__+'. Можно выбрать локальный crypt4.') from error
 
 def get_session(cookie_header):
     cookie = http.cookies.SimpleCookie()
