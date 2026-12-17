@@ -7,6 +7,7 @@ Official references: https://docs.amnezia.org/documentation/amnezia-wg/
 and https://github.com/amnezia-vpn/amneziawg-tools/tree/v3.1.20260812.
 """
 import base64
+import binascii
 import re
 import secrets
 
@@ -109,7 +110,7 @@ def normalize(version,raw):
         elif key=='HeaderProtectionKey':
             if not isinstance(value,str): raise ValueError('HeaderProtectionKey: нужен base64-ключ.')
             try: key_bytes=base64.b64decode(value,validate=True)
-            except ValueError as error: raise ValueError('HeaderProtectionKey: неверный base64.') from error
+            except (ValueError,binascii.Error) as error: raise ValueError('HeaderProtectionKey: неверный base64.') from error
             if len(key_bytes)!=32: raise ValueError('HeaderProtectionKey: требуется 32 байта.')
             result[key]=base64.b64encode(key_bytes).decode()
         elif key in BOOLEANS:
