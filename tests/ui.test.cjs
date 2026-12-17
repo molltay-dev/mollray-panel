@@ -393,3 +393,33 @@ test('failed save keeps editor visible and previous table intact',async()=>{
  assert.match(d.querySelector('.connection-table').textContent,/8443/);
  }finally{dom.window.close()}
 });
+
+
+test('split routing editor builds, reorders, validates and saves scoped rules',async()=>{
+ const existing={type:'field',ruleTag:'mollray-split-rule-1',outboundTag:'direct',port:'443'};
+ const data={ok:true,revision:'initial',inbounds:['test','other'],targets:[{tag:'direct',protocol:'freedom'},{tag:'mollray-egress-psiphon',protocol:'socks'}],rules:[existing],domainStrategy:'AsIs',manual:[],default:{tag:'direct',protocol:'freedom'}};
+ const {dom,d,button,field,calls}=await setup(config,{'api/routing':data,'api/routing/validate':{ok:true,message:'Проверено'},'api/routing/apply':{ok:true,message:'Сохранено'}},'Маршрутизация');
+ try{
+ await waitFor(()=>button('+ Добавить правило'));
+ button('+ Добавить правило').click();
+ assert.equal(d.querySelector('.routing-page').hidden,true);
+ field('Исходящий маршрут').value='mollray-split-block';
+ const inputs=d.querySelectorAll('.routing-input');inputs[0].value='example.com\nfull:example.org';
+ const checks=d.querySelectorAll('.routing-form input[type=checkbox]');checks[1].checked=true;
+ button('Готово').click();
+ assert.equal(d.querySelectorAll('.routing-rule').length,2);
+ d.querySelectorAll('.routing-rule')[1].querySelector('button').click();
+ assert.match(d.querySelector('.routing-rule-heading').textContent,/Блокировать/);
+ field('Стратегия доменов').value='IPOnDemand';
+ button('Проверить правила').click();
+ await waitFor(()=>d.querySelector('#alert').textContent==='Проверено');
+ assert.equal(calls.filter(c=>c.url==='api/routing/apply').length,0);
+ button('Сохранить правила').click();
+ const saved=await waitFor(()=>calls.find(c=>c.url==='api/routing/apply'));
+ const body=JSON.parse(saved.options.body);
+ assert.equal(body.revision,'initial');
+ assert.equal(body.domainStrategy,'IPOnDemand');
+ assert.deepEqual(body.rules,[{outboundTag:'mollray-split-block',domain:['example.com','full:example.org'],inboundTag:['other']},existing]);
+ await waitFor(()=>d.querySelectorAll('.routing-rule').length===1);
+ }finally{dom.window.close()}
+});
