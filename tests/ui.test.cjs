@@ -39,7 +39,10 @@ async function setup(input=config, responses={}, startPage='Подключени
  const field=label=>Array.from(d.querySelectorAll('label')).find(e=>e.querySelector('span')?.textContent===label)?.querySelector('input,select');
  const change=(input,value)=>{input.value=value;input.dispatchEvent(new w.Event('change',{bubbles:true}))};
  await waitFor(()=>button('Подключения'));
- if(startPage!=='Обзор')button(startPage).click();
+ if(startPage==='DNS'||startPage==='Psiphon'||startPage==='WEB Proxy'){
+ button('Дополнительные компоненты').click();
+ if(startPage==='WEB Proxy'){button('Открыть Telegram Proxy').click();button('WEB Proxy').click()}else button('Открыть '+startPage).click();
+ }else if(startPage!=='Обзор')button(startPage).click();
  if(startPage==='Подключения')await waitFor(()=>button('Правка'));
  return {dom,w,d,calls,button,field,change};
 }
@@ -335,16 +338,15 @@ test('subscription form saves limits and local Happ fallback requests selected f
 });
 
 
-test('DNS/Psiphon tab applies independently selected inbound tags',async()=>{
- const data={ok:true,revision:'abc',servers:['1.1.1.1'],dnsTags:['test'],psiphonTags:[],inbounds:['test','other'],psiphon:{configured:true,state:'active',outbound:{settings:{servers:[{address:'127.0.0.1',port:1080}]}}},provision:{active:false,components:{}}};
- const {dom,d,button,field,change,calls}=await setup(config,{'api/egress':data},'DNS / Psiphon');
+test('DNS and Psiphon screens preserve each other’s saved inbound tags',async()=>{
+ const data={ok:true,revision:'abc',servers:['1.1.1.1'],dnsTags:['test'],psiphonTags:['other'],inbounds:['test','other'],psiphon:{configured:true,state:'active',outbound:{settings:{servers:[{address:'127.0.0.1',port:1080}]}}},provision:{active:false,components:{}}};
+ const {dom,d,button,field,change,calls}=await setup(config,{'api/egress':data},'DNS');
  try{
- await waitFor(()=>button('Сохранить DNS / Psiphon'));
+ await waitFor(()=>button('Сохранить DNS'));
  const editor=d.querySelector('[aria-label="DNS серверы"]');editor.value='https://dns.google/dns-query';
  change(field('Изменить глобальный DNS'),'true');
- const groups=d.querySelectorAll('fieldset');
- groups[1].querySelectorAll('input')[1].checked=true;
- button('Сохранить DNS / Psiphon').click();
+ assert.equal(d.querySelectorAll('fieldset').length,1);
+ button('Сохранить DNS').click();
  const call=await waitFor(()=>calls.find(c=>c.url==='api/egress/apply'));
  assert.deepEqual(JSON.parse(call.options.body),{revision:'abc',servers:['https://dns.google/dns-query'],replaceDns:true,dnsTags:['test'],psiphonTags:['other']});
  await waitFor(()=>d.querySelector('#alert').textContent==='Готово');
@@ -421,5 +423,45 @@ test('split routing editor builds, reorders, validates and saves scoped rules',a
  assert.equal(body.domainStrategy,'IPOnDemand');
  assert.deepEqual(body.rules,[{outboundTag:'mollray-split-block',domain:['example.com','full:example.org'],inboundTag:['other']},existing]);
  await waitFor(()=>d.querySelectorAll('.routing-rule').length===1);
+ }finally{dom.window.close()}
+});
+
+
+test('subscription sets shared profile and per-config override',async()=>{
+ const info={...subscriptionInfo,routeProfiles:[{id:'ru',name:'RU'},{id:'ch',name:'CH'}]};
+ const {dom,d,button,field,calls}=await setup(config,{'api/subscriptions':info,'api/subscription/save':info},'Подписки');
+ try{
+ await waitFor(()=>button('+ Создать подписку'));button('+ Создать подписку').click();
+ field('Имя').value='Test';
+ field('Маршрутизация подписки').value='ru';
+ field('Маршрут этого конфига').value='ch';
+ d.querySelector('.subscription-choice input').checked=true;
+ button('Сохранить подписку').click();
+ const call=await waitFor(()=>calls.find(c=>c.url==='api/subscription/save'));
+ const saved=JSON.parse(call.options.body);
+ assert.equal(saved.routeProfile,'ru');assert.deepEqual(saved.routeOverrides,{test:'ch'});
+ await waitFor(()=>d.querySelector('#alert').textContent==='Готово');
+ }finally{dom.window.close()}
+});
+test('components menu contains exactly three component destinations',async()=>{
+ const {dom,d,button}=await setup(config,{},'Дополнительные компоненты');
+ try{
+ assert.equal(d.querySelector('#nav').textContent.includes('WEB Proxy'),false);
+ assert.ok(button('Открыть Telegram Proxy'));assert.ok(button('Открыть DNS'));assert.ok(button('Открыть Psiphon'));
+ button('Открыть Telegram Proxy').click();assert.ok(button('WEB Proxy'));assert.ok(button('MTProto / Telemt'));
+ }finally{dom.window.close()}
+});
+test('personal routing editor saves a copied preset with explicit redirect action',async()=>{
+ const preset={id:'ru',name:'RU',default:'Proxy',builtin:true,rules:[{action:'Direct',domains:['domain:example.org'],ips:[]}]};
+ const {dom,d,button,field,calls}=await setup(config,{'api/routing':{ok:true,inbounds:[],targets:[],rules:[],default:{tag:'direct',protocol:'freedom'}},'api/profiles':{ok:true,profiles:[preset]},'api/profiles/save':{ok:true,profiles:[preset]}},'Маршрутизация');
+ try{
+ await waitFor(()=>button('Персональные маршруты'));button('Персональные маршруты').click();
+ await waitFor(()=>button('Копировать в свой профиль'));button('Копировать в свой профиль').click();
+ field('Действие').value='Redirect';field('Redirect: host:port').value='example.net:443';
+ button('Сохранить профиль').click();
+ const call=await waitFor(()=>calls.find(c=>c.url==='api/profiles/save'));
+ const payload=JSON.parse(call.options.body);
+ assert.equal(payload.operation,'create');assert.equal(payload.rules[0].target,'example.net:443');
+ await waitFor(()=>d.querySelector('#alert').textContent==='Готово');
  }finally{dom.window.close()}
 });
