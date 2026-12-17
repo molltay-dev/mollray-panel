@@ -147,7 +147,7 @@ def routing_read(config,psiphon=None):
             'manual':custom,'dnsRule':any(r.get('ruleTag')==PREFIX+'dns-rule' for r in rules),
             'psiphonFallback':any(r.get('ruleTag')==PREFIX+'psiphon-rule' for r in rules),
             'default':{'tag':out[0].get('tag','') if out else '', 'protocol':out[0].get('protocol','?') if out else 'freedom'},
-            'domainStrategy':routing.get('domainStrategy') or 'AsIs','script':bool(routing.get('script'))}
+            'domainStrategy':next((x for x in STRATEGIES if x.lower()==str(routing.get('domainStrategy','')).lower()),'AsIs'),'script':bool(routing.get('script'))}
 
 def string_list(value,field,max_items=100):
     if not isinstance(value,list) or len(value)>max_items:
@@ -239,6 +239,9 @@ def routing_apply(config,request,psiphon=None):
             network=row.get('network','')
             inbound=selection(row.get('inboundTag',[]),allowed_in)
             if network not in ('','tcp','udp','tcp,udp'): raise ValueError('Сеть: TCP, UDP или обе.')
+            if target==PSIPHON_TAG:
+                if network not in ('','tcp'): raise ValueError('Psiphon поддерживает только TCP; задайте отдельное правило UDP.')
+                network='tcp'
             if domains: rule['domain']=domains
             if ips: rule['ip']=ips
             if ports: rule['port']=ports
