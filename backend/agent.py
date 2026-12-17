@@ -178,6 +178,8 @@ def sample_subscription_stats(config,records):
         up=counters.get((rid,'uplink'),record.get('lastUp',0) if same else 0)
         down=counters.get((rid,'downlink'),record.get('lastDown',0) if same else 0)
         subscriptions.update_counters(record,generation,up,down,ips.get(rid,0))
+        record['statsAvailable']=True
+        record['statsUpdated']=int(time.time())
         changed=changed or before!=record
     return changed
 
@@ -187,6 +189,12 @@ def checkpoint_stats(config,records):
             subscriptions.publish(records)
     except (ActionError,OSError,ValueError,TypeError,subprocess.SubprocessError):
         # Do not silently report zero usage if the collector is unavailable.
+        changed=False
+        for record in records:
+            if (record.get('trafficGb') or record.get('ipLimit')) and record.get('statsAvailable') is not False:
+                record['statsAvailable']=False
+                changed=True
+        if changed: subscriptions.publish(records)
         print('MollRay: subscription statistics unavailable',flush=True)
 
 def enforce_subscription_limits():
@@ -200,7 +208,7 @@ def enforce_subscription_limits():
         subscriptions.remove_blocked_clients(config,records)
         if json.dumps(config,sort_keys=True)!=before:
             apply_xray(json.dumps(config,ensure_ascii=False,indent=2),
-                       hashlib.sha256(raw).hexdigest(),subscription_records=records)
+                       hashlib.sha256(raw).hexdigest(),subscription_records=records,preserve_inactive=True)
 
 def limit_monitor():
     while True:
@@ -224,7 +232,7 @@ def subscription_access(request):
             if changed: subscriptions.publish(records)
         return {'ok':True,'reason':reason}
 
-def apply_xray(config, revision=None, subscription_records=None):
+def apply_xray(config, revision=None, subscription_records=None, preserve_inactive=False):
     with LOCK:
         previous = XRAY_CONFIG.read_bytes() if XRAY_CONFIG.exists() else None
         current_revision = hashlib.sha256(previous or b'').hexdigest()
@@ -251,9 +259,10 @@ def apply_xray(config, revision=None, subscription_records=None):
         backup = make_backup(XRAY_CONFIG, 'xray')
         atomic_write(XRAY_CONFIG, config.encode('utf-8'))
         try:
-            run('systemctl', 'restart', 'xray', timeout=20, check=True)
-            time.sleep(0.5)
-            run('systemctl', 'is-active', 'xray', timeout=5, check=True)
+            if was_active or not preserve_inactive:
+                run('systemctl', 'restart', 'xray', timeout=20, check=True)
+                time.sleep(0.5)
+                run('systemctl', 'is-active', 'xray', timeout=5, check=True)
             if projection is not None:
                 make_backup(subscriptions.STATE, 'subscriptions')
                 subscriptions.publish(projection)
@@ -268,6 +277,8 @@ def apply_xray(config, revision=None, subscription_records=None):
                 raise ActionError('Конфигурация восстановлена, но восстановить состояние Xray не удалось: ' + str(rollback_error)) from error
             raise ActionError('Xray не запустился; предыдущая конфигурация восстановлена. ' + str(error))
         message = 'Конфигурация применена, Xray перезапущен.'
+        if preserve_inactive and not was_active:
+            return {'ok': True, 'message': 'Конфигурация обновлена; Xray оставлен остановленным.', 'backup': backup, 'revision': hashlib.sha256(config.encode('utf-8')).hexdigest()}
         try:
             enabled = run('systemctl', 'enable', 'xray', timeout=10)
             if not enabled['ok']:
@@ -725,7 +736,13 @@ def dispatch(request):
         if name == 'nginx':
             check = run('nginx', '-t', timeout=10)
             if not check['ok']: raise ActionError(check['message'])
-        result = run('systemctl', operation, name, timeout=25)
+        if name=='xray' and operation in ('stop','restart','reload'):
+            with LOCK:
+                if XRAY_CONFIG.is_file():
+                    checkpoint_stats(json.loads(XRAY_CONFIG.read_text()),subscriptions.load())
+                result = run('systemctl', operation, name, timeout=25)
+        else:
+            result = run('systemctl', operation, name, timeout=25)
         if result['ok'] and name != 'nginx' and operation == 'start':
             run('systemctl', 'enable', name, timeout=10)
         return result
