@@ -232,6 +232,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except (ValueError,TypeError,KeyError,UnicodeError):
                 return self.respond(503,b'JSON subscription unavailable','text/plain; charset=utf-8')
             return self.respond(200,body,'application/json; charset=utf-8',headers)
+        try:
+            routing=subscriptions.ordinary_routing(record,'incy' if 'incy' in self.headers.get('User-Agent','').lower() else 'happ')
+            if routing: headers['routing']=routing
+        except (ValueError,OSError,TypeError,KeyError):
+            return self.respond(200,subscriptions.warning_feed('Выберите JSON-подписку для этой маршрутизации'),'text/plain; charset=utf-8',headers)
         return self.respond(200,record['feed'].encode('ascii'),'text/plain; charset=utf-8',headers)
     def do_HEAD(self):
         if self.headers.get('X-MollRay-Public')=='1': return self.public_feed()
@@ -249,7 +254,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 try: return self.jsend(200,metrics.sample())
                 except (OSError,ValueError,KeyError) as error: return self.jsend(503,{'ok':False,'error':'Не удалось прочитать метрики Linux.'})
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-            params = {'routing': {'action':'routing_read'}, 'xray/health': {'action':'xray_health'}, 'egress': {'action':'egress_read'}, 'integrations': {'action':'integrations'}, 'subscriptions': {'action':'subscriptions_list'}, 'update/check': {'action':'update_check'}, 'update/status': {'action':'update_status'}, 'certificates': {'action': 'certificates'}, 'telemt': {'action': 'telemt_read'}, 'status': {'action': 'status'}, 'xray': {'action': 'xray_read'}, 'site': {'action': 'site_read'}, 'logs': {'action': 'logs', 'name': query.get('service', ['xray'])[0]}}
+            params = {'profiles': {'action':'profiles_list'}, 'routing': {'action':'routing_read'}, 'xray/health': {'action':'xray_health'}, 'egress': {'action':'egress_read'}, 'integrations': {'action':'integrations'}, 'subscriptions': {'action':'subscriptions_list'}, 'update/check': {'action':'update_check'}, 'update/status': {'action':'update_status'}, 'certificates': {'action': 'certificates'}, 'telemt': {'action': 'telemt_read'}, 'status': {'action': 'status'}, 'xray': {'action': 'xray_read'}, 'site': {'action': 'site_read'}, 'logs': {'action': 'logs', 'name': query.get('service', ['xray'])[0]}}
             if route not in params: return self.jsend(404, {'ok': False, 'error': 'Адрес не найден.'})
             try: result = ask_agent(params[route])
             except AgentError as error: return self.jsend(503, {'ok': False, 'error': str(error)})
@@ -360,10 +365,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.jsend(503, {'ok': False, 'error': 'Для QR-кодов установите python3-qrcode на VPS.'})
             except qrcode.exceptions.DataOverflowError:
                 return self.jsend(400, {'ok': False, 'error': 'Ссылка слишком длинная для QR.'})
-        paths = {'routing/validate': 'routing_validate', 'routing/apply': 'routing_apply', 'integrations/start': 'integrations_start', 'egress/apply': 'egress_apply', 'subscription/save': 'subscription_save', 'update/start': 'update_start', 'certificate/prepare': 'certificate_prepare', 'reality/generate': 'reality_generate', 'reality/scan': 'reality_scan', 'reality/keypair': 'reality_keypair', 'reality/public': 'reality_public', 'telemt/apply': 'telemt_apply', 'xray/validate': 'xray_validate', 'xray/apply': 'xray_apply', 'site/save': 'site_write', 'nginx/test': 'nginx_test', 'service': 'service'}
+        paths = {'profiles/save': 'profiles_save', 'routing/validate': 'routing_validate', 'routing/apply': 'routing_apply', 'integrations/start': 'integrations_start', 'egress/apply': 'egress_apply', 'subscription/save': 'subscription_save', 'update/start': 'update_start', 'certificate/prepare': 'certificate_prepare', 'reality/generate': 'reality_generate', 'reality/scan': 'reality_scan', 'reality/keypair': 'reality_keypair', 'reality/public': 'reality_public', 'telemt/apply': 'telemt_apply', 'xray/validate': 'xray_validate', 'xray/apply': 'xray_apply', 'site/save': 'site_write', 'nginx/test': 'nginx_test', 'service': 'service'}
         action = paths.get(suffix[4:])
         if not action: return self.jsend(404, {'ok': False, 'error': 'Операция не найдена.'})
         payload = {'action': action}
+        if action == 'profiles_save':
+            for key in ('operation','id','name','default','rules'):
+                if key in request: payload[key]=request[key]
         if action in ('routing_validate','routing_apply'):
             for key in ('revision','rules','domainStrategy'):
                 if key in request: payload[key]=request[key]
@@ -371,7 +379,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             for key in ('revision','servers','dnsTags','psiphonTags','replaceDns'):
                 if key in request: payload[key]=request[key]
         if action == 'subscription_save':
-            for key in ('operation','id','name','path','tags','enabled','trafficGb','expires','hwidLimit','ipLimit'):
+            for key in ('operation','id','name','path','tags','enabled','trafficGb','expires','hwidLimit','ipLimit','routeProfile','routeOverrides'):
                 if key in request: payload[key]=request[key]
         if action == 'update_start': payload['sha']=request.get('sha')
         if action == 'reality_public': payload['privateKey'] = request.get('privateKey')
