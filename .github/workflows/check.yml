@@ -21,6 +21,16 @@ jobs:
           unzip -q "$RUNNER_TEMP/xray.zip" xray -d "$RUNNER_TEMP/xray"
           chmod +x "$RUNNER_TEMP/xray/xray"
           echo "MOLLRAY_TEST_XRAY=$RUNNER_TEMP/xray/xray" >> "$GITHUB_ENV"
+      - name: Download pinned Telemt integration binary
+        run: |
+          curl -fsSL --retry 3 https://github.com/telemt/telemt/releases/download/3.5.17/telemt-x86_64-linux-gnu.tar.gz -o "$RUNNER_TEMP/telemt.tar.gz"
+          echo "0570762ddcd79530d666b09e955b955bb52c9e134cc8b8ed1a0f50ad28d58a0e  $RUNNER_TEMP/telemt.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/telemt"
+          tar -xzf "$RUNNER_TEMP/telemt.tar.gz" -C "$RUNNER_TEMP/telemt"
+          BIN=$(find "$RUNNER_TEMP/telemt" -type f -name telemt -print -quit)
+          test -n "$BIN"
+          chmod +x "$BIN"
+          echo "MOLLRAY_TEST_TELEMT=$BIN" >> "$GITHUB_ENV"
       - name: Test Python backend
         run: |
           python3 -m compileall -q backend
