@@ -163,6 +163,16 @@ def port_available(port,tcp=False,udp=True):
     finally:
         for sock in sockets: sock.close()
 
+def check_private_subnet(cidr):
+    wanted=ipaddress.ip_network(cidr)
+    routes=json.loads(cmd('ip','-j','-4','route','show','table','all'))
+    for row in routes:
+        dst=row.get('dst','default')
+        if dst in ('default','0.0.0.0/0'): continue
+        try: existing=ipaddress.ip_network(dst,strict=False)
+        except ValueError: continue
+        if wanted.overlaps(existing): raise ValueError('Подсеть VPN пересекается с существующей маршрутизацией: '+str(existing))
+
 def secret_pem(key):
     return key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption())
 
@@ -231,6 +241,7 @@ def start_openvpn(port):
     if not package_installed('openvpn'): raise ValueError('Сначала установите OpenVPN.')
     if not Path('/dev/net/tun').is_char_device(): raise ValueError('На VPS недоступен TUN.')
     port_available(port)
+    check_private_subnet(OPENVPN_PREFIX)
     directory=folder('openvpn')
     directory.mkdir(mode=0o700,parents=True,exist_ok=True)
     # CRL must be readable after privileges are dropped. Individual keys remain 0600.
@@ -509,7 +520,7 @@ def configure_outline(url,fingerprint):
 def outline_call(settings,method,path,body=None):
     if not re.fullmatch(r'/server|/access-keys(?:/[0-9A-Za-z_-]{1,64})?',path): raise ValueError('Операция API не разрешена.')
     if method not in ('GET','POST','DELETE'): raise ValueError('Неизвестная операция.')
-    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT);ctx.check_hostname=False;ctx.verify_mode=ssl.CERT_NONE
+    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT);ctx.minimum_version=ssl.TLSVersion.TLSv1_2;ctx.check_hostname=False;ctx.verify_mode=ssl.CERT_NONE
     conn=http.client.HTTPSConnection('127.0.0.1',settings['port'],timeout=5,context=ctx)
     try:
         conn.connect()
@@ -528,7 +539,7 @@ def outline_action(request):
     if not settings: raise ValueError('Подключите локальный Outline Server.')
     action=request.get('operation')
     if action=='create':
-        result=outline_call(settings,'POST','/access-keys',{'name':protocols.label(request.get('name'))})
+        result=outline_call(settings,'POST','/access-keys',{'name':protocols.label(request.get('name')),'method':protocols.METHOD})
         return {'ok':True,'export':{'filename':'','content':result['accessUrl']},'message':'Ключ Outline создан.'}
     key=request.get('name')
     if not isinstance(key,str) or not re.fullmatch(r'[0-9A-Za-z_-]{1,64}',key): raise ValueError('Неизвестный ID ключа.')
@@ -536,9 +547,7 @@ def outline_action(request):
         outline_call(settings,'DELETE','/access-keys/'+key)
         return {'ok':True,'message':'Ключ Outline отозван.'}
     if action=='export':
-        data=outline_call(settings,'GET','/access-keys')
-        row=next((x for x in data.get('accessKeys',[]) if str(x.get('id'))==key),None)
-        if not row: raise ValueError('Ключ не найден.')
+        row=outline_call(settings,'GET','/access-keys/'+key)
         return {'ok':True,'export':{'filename':'','content':row['accessUrl']}}
     raise ValueError('Неизвестная операция.')
 
@@ -591,6 +600,7 @@ def action(request,host,certs):
             start_openvpn(port);export=openvpn_add(read_state(kind),name,host)
         elif kind=='amneziawg':
             port_available(port)
+            check_private_subnet('10.79.0.0/24')
             if not package_installed('awg') or not package_installed('awg-quick'): raise ValueError('Установите совместимый AmneziaWG.')
             export=awg_add({'port':port,'private':protocols.keypair()[0],'clients':[]},name,host,True)
         else:
