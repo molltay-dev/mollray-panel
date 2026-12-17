@@ -650,6 +650,9 @@ def action(request,host,certs):
     kind=request.get('kind');operation=request.get('operation')
     if kind=='outline': return outline_action(request)
     if kind not in INSTALLABLE: raise ValueError('Неизвестный движок.')
+    if kind=='amneziawg' and operation=='profile_defaults':
+        version=request.get('version','3.1')
+        return {'ok':True,'profile':amneziawg.presets(version),'message':'Новый шаблон AmneziaWG; параметры ещё не применены.'}
     if operation=='install': return start_install(kind)
     state=read_state(kind)
     if kind=='amneziawg' and operation=='profile':
