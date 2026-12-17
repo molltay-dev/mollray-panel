@@ -149,6 +149,8 @@ class XrayCoreMatrixTests(unittest.TestCase):
                 self.wfile.write(payload)
             def log_message(self,*args): pass
         with http.server.HTTPServer(('127.0.0.1',0),Target) as httpd:
+            # Xray blocks private destinations by default. Allow this one test-only HTTP endpoint.
+            cfg['outbounds'][0]['settings']={'finalRules':[{'action':'allow','ip':['127.0.0.1/32'],'port':httpd.server_port}]}
             worker=threading.Thread(target=httpd.serve_forever,daemon=True)
             worker.start()
             processes=[]
