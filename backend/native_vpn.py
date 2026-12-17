@@ -1,0 +1,604 @@
+"""Native service provisioning for OpenVPN and TrustTunnel.
+
+No unreviewed installer, arbitrary shell command, or change to the host's
+global routing/firewall is accepted. Dedicated instances use fixed paths.
+"""
+import base64
+import hashlib
+import hmac
+import http.client
+import ipaddress
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import secrets
+import shutil
+import socket
+import ssl
+import subprocess
+import tarfile
+import tempfile
+import time
+import urllib.parse
+from datetime import datetime, timedelta, timezone
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID, ExtendedKeyUsageOID
+
+import protocols
+import provision
+
+ROOT=Path('/var/lib/mollray-vpn')
+OPENVPN_CONFIG=Path('/etc/openvpn/server/mollray.conf')
+OPENVPN_UNIT='openvpn-server@mollray.service'
+TRUST_UNIT='mollray-trusttunnel.service'
+TRUST_UNIT_FILE=Path('/etc/systemd/system/mollray-trusttunnel.service')
+TRUST_BINARY=Path('/opt/mollray/trusttunnel_endpoint')
+TRUST_RELEASE='v1.3.1'
+TRUST_ASSETS={
+    'x86_64': '29fd330eafab37eb8ab668dcbd57aa8f99b46e26b268e5dc9b416a483fadca97',
+    'aarch64': 'b82795893d50ea1ffe92fe5712d14282a024e87ee968cca25afdc4cb0aae6238',
+}
+OPENVPN_PREFIX='10.78.0.0/24'
+AWG_CONFIG=Path('/etc/amnezia/amneziawg/mollray-awg.conf')
+AWG_UNIT='awg-quick@mollray-awg.service'
+OUTLINE_FILE='outline.json'
+INSTALLABLE=('openvpn','trusttunnel','amneziawg')
+
+def folder(kind):
+    if kind not in INSTALLABLE: raise ValueError('Неизвестный движок.')
+    path=ROOT/kind
+    if ROOT.is_symlink() or path.is_symlink(): raise ValueError('Недопустимый каталог VPN.')
+    return path
+
+def atomic(path,data,mode=0o600):
+    if path.is_symlink(): raise ValueError('Нельзя заменить символическую ссылку.')
+    provision.atomic(path,data,mode)
+
+def read_state(kind):
+    path=folder(kind)/'state.json'
+    if not path.exists(): return None
+    state=json.loads(path.read_text())
+    if not isinstance(state,dict): raise ValueError('Повреждён реестр VPN.')
+    return state
+
+def write_state(kind,state):
+    atomic(folder(kind)/'state.json',json.dumps(state,ensure_ascii=False).encode())
+
+def package_installed(name):
+    return shutil.which(name) is not None
+
+def cmd(*args,timeout=20,stdin=None):
+    """Fixed argv only; do not expose process output that may contain keys."""
+    try:
+        result=subprocess.run(args,input=stdin,capture_output=True,timeout=timeout,check=False)
+    except (OSError,subprocess.TimeoutExpired) as error:
+        raise ValueError(Path(args[0]).name+': команда недоступна или превышен таймаут.') from error
+    if result.returncode:
+        raise ValueError(Path(args[0]).name+': код '+str(result.returncode)+'. Проверьте журнал службы.')
+    return result.stdout
+
+def system_active(unit):
+    return provision.active(unit)
+
+def install_state(kind):
+    path=folder(kind)/'install.json'
+    try: result=json.loads(path.read_text())
+    except (OSError,ValueError): return {}
+    if result.get('state')=='running' and not system_active('mollray-vpn-install-'+kind+'.service'):
+        result={'state':'failed','message':'Задача прервана.'}
+    return result
+
+def start_install(kind):
+    if kind not in INSTALLABLE: raise ValueError('Неизвестный движок.')
+    unit='mollray-vpn-install-'+kind
+    if system_active(unit+'.service'): return {'ok':True,'message':'Установка уже выполняется.'}
+    cmd('systemd-run','--unit='+unit,'--collect','--no-block','--property=RuntimeMaxSec=900',
+        '/usr/bin/python3','/opt/mollray/native_vpn.py','--install',kind,timeout=10)
+    return {'ok':True,'message':'Установка запущена; обновите статус компонента.'}
+
+def install(kind):
+    import fcntl
+    ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
+    os.chmod(ROOT,0o700)
+    directory=folder(kind);directory.mkdir(mode=0o700,exist_ok=True)
+    status=directory/'install.json'
+    atomic(status,json.dumps({'state':'running','message':'Проверка зависимостей.'}).encode())
+    try:
+        with open('/run/lock/mollray-update.lock','a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            if kind=='trusttunnel':
+                fetch_trust_binary()
+            else:
+                package={'openvpn':'openvpn','amneziawg':'amneziawg-tools'}[kind]
+                binary={'openvpn':'openvpn','amneziawg':'awg'}[kind]
+                if not package_installed(binary):
+                    # Only signed packages already available in configured OS repositories.
+                    env=dict(os.environ,DEBIAN_FRONTEND='noninteractive')
+                    for args in [('apt-get','update'),('apt-get','install','-y','--no-install-recommends',package)]:
+                        subprocess.run(args,env=env,check=True,timeout=350,stdin=subprocess.DEVNULL)
+                if not package_installed(binary): raise ValueError('Пакет не установил нужный исполняемый файл.')
+                if kind=='amneziawg' and not package_installed('awg-quick'):
+                    raise ValueError('Нет awg-quick. Нужен совместимый пакет AmneziaWG.')
+        result={'state':'success','message':'Движок установлен. Создайте экземпляр в панели.'}
+    except (OSError,ValueError,subprocess.SubprocessError,tarfile.TarError) as error:
+        result={'state':'failed','message':str(error)[:200]+'; см. journalctl -u mollray-vpn-install-'+kind+'.service'}
+    atomic(status,json.dumps(result,ensure_ascii=False).encode())
+
+def fetch_trust_binary():
+    arch=platform.machine()
+    if arch not in TRUST_ASSETS: raise ValueError('Архитектура TrustTunnel не поддерживается.')
+    if TRUST_BINARY.exists():
+        version=cmd(str(TRUST_BINARY),'--version').decode(errors='replace')
+        if TRUST_RELEASE.removeprefix('v') in version: return
+        raise ValueError('Обнаружена другая версия TrustTunnel. Автоматически не перезаписываем.')
+    asset='trusttunnel-'+TRUST_RELEASE+'-linux-'+arch+'.tar.gz'
+    with tempfile.TemporaryDirectory() as tmp:
+        archive=Path(tmp)/asset
+        provision.download('https://github.com/TrustTunnel/TrustTunnel/releases/download/'+TRUST_RELEASE+'/'+asset,archive,100_000_000)
+        if hashlib.sha256(archive.read_bytes()).hexdigest()!=TRUST_ASSETS[arch]:
+            raise ValueError('SHA256 TrustTunnel не совпадает.')
+        with tarfile.open(archive,'r:gz') as tar:
+            rows=[m for m in tar.getmembers() if Path(m.name).name=='trusttunnel_endpoint' and m.isfile() and m.size<150_000_000]
+            if len(rows)!=1: raise ValueError('В архиве отсутствует единственный endpoint.')
+            atomic(TRUST_BINARY,tar.extractfile(rows[0]).read(),0o755)
+    try: cmd(str(TRUST_BINARY),'--version')
+    except ValueError:
+        TRUST_BINARY.unlink(missing_ok=True)
+        raise
+
+def port_available(port,tcp=False,udp=True):
+    sockets=[]
+    try:
+        for enabled,kind in [(tcp,socket.SOCK_STREAM),(udp,socket.SOCK_DGRAM)]:
+            if enabled:
+                sock=socket.socket(socket.AF_INET,kind);sockets.append(sock)
+                sock.bind(('0.0.0.0',port))
+    except OSError as error:
+        raise ValueError('Порт уже занят или недоступен.') from error
+    finally:
+        for sock in sockets: sock.close()
+
+def secret_pem(key):
+    return key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption())
+
+def cert_pem(cert):
+    return cert.public_bytes(serialization.Encoding.PEM)
+
+def issue_cert(name,issuer_cert=None,issuer_key=None,server=False):
+    key=ec.generate_private_key(ec.SECP256R1())
+    subject=x509.Name([x509.NameAttribute(NameOID.COMMON_NAME,name)])
+    now=datetime.now(timezone.utc)
+    ca=issuer_cert is None
+    cert=(x509.CertificateBuilder().subject_name(subject).issuer_name(subject if ca else issuer_cert.subject)
+          .public_key(key.public_key()).serial_number(x509.random_serial_number())
+          .not_valid_before(now-timedelta(minutes=5)).not_valid_after(now+timedelta(days=3650 if ca else 365))
+          .add_extension(x509.BasicConstraints(ca=ca,path_length=0 if ca else None),critical=True)
+          .add_extension(x509.KeyUsage(digital_signature=True,content_commitment=False,key_encipherment=False,data_encipherment=False,
+                      key_agreement=False,key_cert_sign=ca,crl_sign=ca,encipher_only=False,decipher_only=False),critical=True)
+          .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()),critical=False))
+    if not ca:
+        cert=cert.add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH if server else ExtendedKeyUsageOID.CLIENT_AUTH]),critical=False)
+        cert=cert.add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer_key.public_key()),critical=False)
+    return key,cert.sign(key if ca else issuer_key,hashes.SHA256())
+
+def load_ca(directory):
+    return (x509.load_pem_x509_certificate((directory/'ca.pem').read_bytes()),
+            serialization.load_pem_private_key((directory/'ca.key').read_bytes(),password=None))
+
+def crl_bytes(directory,revoked):
+    ca,key=load_ca(directory)
+    now=datetime.now(timezone.utc)
+    crl=x509.CertificateRevocationListBuilder().issuer_name(ca.subject).last_update(now-timedelta(minutes=1)).next_update(now+timedelta(days=365))
+    for serial in revoked:
+        crl=crl.add_revoked_certificate(x509.RevokedCertificateBuilder().serial_number(int(serial)).revocation_date(now).build())
+    return crl.sign(key,hashes.SHA256()).public_bytes(serialization.Encoding.PEM)
+
+def openvpn_config(directory,port):
+    return f"""port {port}
+proto udp4
+dev mollray-ovpn
+dev-type tun
+topology subnet
+server 10.78.0.0 255.255.255.0
+ca {directory}/ca.pem
+cert {directory}/server.pem
+key {directory}/server.key
+dh none
+tls-crypt-v2 {directory}/tls-crypt-v2.key
+tls-version-min 1.2
+verify-client-cert require
+remote-cert-tls client
+data-ciphers AES-256-GCM:CHACHA20-POLY1305:AES-128-GCM
+auth SHA256
+allow-compression no
+crl-verify {directory}/crl.pem
+keepalive 10 60
+user nobody
+group nogroup
+persist-key
+persist-tun
+explicit-exit-notify 1
+verb 3
+"""
+
+def start_openvpn(port):
+    if read_state('openvpn') or OPENVPN_CONFIG.exists(): raise ValueError('OpenVPN уже существует; чужой конфиг не перезаписывается.')
+    if not package_installed('openvpn'): raise ValueError('Сначала установите OpenVPN.')
+    if not Path('/dev/net/tun').is_char_device(): raise ValueError('На VPS недоступен TUN.')
+    port_available(port)
+    directory=folder('openvpn')
+    directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+    # CRL must be readable after privileges are dropped. Individual keys remain 0600.
+    ROOT.chmod(0o711);directory.chmod(0o711)
+    ca_key,ca=issue_cert('mollray OpenVPN CA')
+    key,cert=issue_cert('mollray-openvpn',ca,ca_key,server=True)
+    for name,value in [('ca.pem',cert_pem(ca)),('ca.key',secret_pem(ca_key)),('server.pem',cert_pem(cert)),('server.key',secret_pem(key))]:
+        atomic(directory/name,value)
+    atomic(directory/'crl.pem',crl_bytes(directory,[]),0o644)
+    cmd('openvpn','--genkey','tls-crypt-v2-server',str(directory/'tls-crypt-v2.key'))
+    (directory/'tls-crypt-v2.key').chmod(0o600)
+    atomic(OPENVPN_CONFIG,openvpn_config(directory,port).encode())
+    try:
+        cmd('systemctl','enable','--now',OPENVPN_UNIT)
+        if not system_active(OPENVPN_UNIT): raise ValueError('OpenVPN не запущен.')
+        write_state('openvpn',{'port':port,'clients':[],'revoked':[]})
+    except Exception:
+        subprocess.run(['systemctl','disable','--now',OPENVPN_UNIT],check=False,timeout=20,capture_output=True)
+        OPENVPN_CONFIG.unlink(missing_ok=True)
+        raise
+
+def openvpn_add(state,name,host):
+    directory=folder('openvpn')
+    if len(state['clients'])>=100 or any(c['name']==name for c in state['clients']): raise ValueError('Имя занято или достигнут лимит.')
+    ca,ca_key=load_ca(directory)
+    key,cert=issue_cert('client-'+secrets.token_hex(12),ca,ca_key)
+    with tempfile.TemporaryDirectory() as tmp:
+        tls=Path(tmp)/'tls.key'
+        cmd('openvpn','--tls-crypt-v2',str(directory/'tls-crypt-v2.key'),'--genkey','tls-crypt-v2-client',str(tls))
+        tls_key=tls.read_text()
+    content=f"""client
+dev tun
+proto udp4
+remote {host} {state['port']}
+nobind
+persist-key
+persist-tun
+remote-cert-tls server
+verify-x509-name mollray-openvpn name
+tls-version-min 1.2
+data-ciphers AES-256-GCM:CHACHA20-POLY1305:AES-128-GCM
+auth SHA256
+allow-compression no
+verb 3
+<ca>
+{cert_pem(ca).decode().strip()}
+</ca>
+<cert>
+{cert_pem(cert).decode().strip()}
+</cert>
+<key>
+{secret_pem(key).decode().strip()}
+</key>
+<tls-crypt-v2>
+{tls_key.strip()}
+</tls-crypt-v2>
+"""
+    state['clients'].append({'name':name,'serial':str(cert.serial_number),'expires':(datetime.now(timezone.utc)+timedelta(days=365)).date().isoformat()})
+    write_state('openvpn',state)
+    return {'filename':name+'.ovpn','content':content,'once':True}
+
+def openvpn_revoke(state,name):
+    client=next((x for x in state['clients'] if x['name']==name),None)
+    if not client: raise ValueError('Клиент не найден.')
+    directory=folder('openvpn');old=(directory/'crl.pem').read_bytes()
+    state['revoked'].append(client['serial']);state['clients'].remove(client)
+    atomic(directory/'crl.pem',crl_bytes(directory,state['revoked']),0o644)
+    was_active=system_active(OPENVPN_UNIT)
+    try:
+        if was_active:
+            cmd('systemctl','restart',OPENVPN_UNIT)
+            if not system_active(OPENVPN_UNIT): raise ValueError('OpenVPN не запущен.')
+        write_state('openvpn',state)
+    except Exception:
+        atomic(directory/'crl.pem',old,0o644)
+        if was_active: subprocess.run(['systemctl','restart',OPENVPN_UNIT],check=False,timeout=20,capture_output=True)
+        raise
+
+def trust_paths():
+    return folder('trusttunnel')
+
+def trust_config(directory,port,host,cert_name):
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}',cert_name): raise ValueError('Некорректное имя сертификата.')
+    vpn=f"""listen_address = "0.0.0.0:{port}"
+ipv6_available = true
+allow_private_network_connections = false
+credentials_file = "{directory}/credentials.toml"
+ping_enable = true
+[listen_protocols.http2]
+[forward_protocol]
+direct = {{}}
+"""
+    hosts=f"""[[main_hosts]]
+hostname = "{host}"
+cert_chain_path = "/run/credentials/{TRUST_UNIT}/cert.pem"
+private_key_path = "/run/credentials/{TRUST_UNIT}/key.pem"
+"""
+    # Run as a dedicated dynamic user; the private config is delivered by PID1.
+    # Paths in vpn.toml point at the credential directory instead of root-owned files.
+    vpn=vpn.replace(str(directory)+'/credentials.toml','/run/credentials/'+TRUST_UNIT+'/credentials.toml')
+    unit=f"""[Unit]
+Description=mollray TrustTunnel endpoint
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=mollray-trusttunnel
+WorkingDirectory=/var/lib/mollray-trusttunnel
+LoadCredential=vpn.toml:{directory}/vpn.toml
+LoadCredential=hosts.toml:{directory}/hosts.toml
+LoadCredential=credentials.toml:{directory}/credentials.toml
+LoadCredential=cert.pem:/etc/letsencrypt/live/{cert_name}/fullchain.pem
+LoadCredential=key.pem:/etc/letsencrypt/live/{cert_name}/privkey.pem
+ExecStart={TRUST_BINARY} %d/vpn.toml %d/hosts.toml
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+[Install]
+WantedBy=multi-user.target
+"""
+    return vpn,hosts,unit
+
+def trust_credentials(clients):
+    return ''.join('[[client]]\nusername = '+json.dumps(c['name'])+'\npassword = '+json.dumps(c['password'])+'\n' for c in clients)
+
+def trust_probe(host,port):
+    context=ssl.create_default_context()
+    context.set_alpn_protocols(['h2'])
+    for _ in range(12):
+        try:
+            with socket.create_connection(('127.0.0.1',port),timeout=1.5) as raw:
+                with context.wrap_socket(raw,server_hostname=host) as tls:
+                    if tls.selected_alpn_protocol()=='h2': return
+        except OSError: pass
+        time.sleep(.25)
+    raise ValueError('TrustTunnel не прошёл проверку TLS/HTTP2; проверьте сертификат и журнал.')
+
+def start_trust(port,host,cert_name,name):
+    if read_state('trusttunnel') or TRUST_UNIT_FILE.exists(): raise ValueError('TrustTunnel уже настроен.')
+    if not TRUST_BINARY.is_file(): raise ValueError('Сначала установите TrustTunnel.')
+    protocols.endpoint(host,port)
+    port_available(port,tcp=True,udp=False)
+    directory=trust_paths();directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+    vpn,hosts,unit=trust_config(directory,port,host,cert_name)
+    state={'port':port,'host':host,'cert':cert_name,'clients':[{'name':name,'password':secrets.token_urlsafe(32)}]}
+    for filename,value in [('vpn.toml',vpn),('hosts.toml',hosts),('credentials.toml',trust_credentials(state['clients']))]:
+        atomic(directory/filename,value.encode())
+    atomic(TRUST_UNIT_FILE,unit.encode(),0o644)
+    try:
+        cmd('systemctl','daemon-reload')
+        cmd('systemctl','enable','--now',TRUST_UNIT)
+        trust_probe(host,port)
+        write_state('trusttunnel',state)
+    except Exception:
+        subprocess.run(['systemctl','disable','--now',TRUST_UNIT],check=False,capture_output=True,timeout=20)
+        TRUST_UNIT_FILE.unlink(missing_ok=True)
+        subprocess.run(['systemctl','daemon-reload'],check=False,capture_output=True,timeout=10)
+        raise
+    return trust_export(state,name)
+
+def trust_export(state,name):
+    if not system_active(TRUST_UNIT): raise ValueError('Запустите TrustTunnel перед экспортом.')
+    if not any(x['name']==name for x in state['clients']): raise ValueError('Клиент не найден.')
+    directory=Path('/run/credentials')/TRUST_UNIT
+    result=cmd(str(TRUST_BINARY),str(directory/'vpn.toml'),str(directory/'hosts.toml'),'-c',name,'-a',protocols.endpoint(state['host'],state['port']))
+    if not result or len(result)>100_000: raise ValueError('Не получен клиентский конфиг.')
+    return {'filename':name+'.toml','content':result.decode('utf-8')}
+
+def trust_modify(state,name,remove=False):
+    clients=state['clients']
+    match=next((x for x in clients if x['name']==name),None)
+    if remove:
+        if match is None: raise ValueError('Клиент не найден.')
+        if len(clients)==1: raise ValueError('Остановите службу, если хотите отключить последнего клиента.')
+        clients.remove(match)
+    else:
+        if match or len(clients)>=100: raise ValueError('Имя занято или достигнут лимит.')
+        clients.append({'name':name,'password':secrets.token_urlsafe(32)})
+    directory=trust_paths();file=directory/'credentials.toml';old=file.read_bytes()
+    atomic(file,trust_credentials(clients).encode())
+    active=system_active(TRUST_UNIT)
+    try:
+        if active:
+            cmd('systemctl','restart',TRUST_UNIT)
+            trust_probe(state['host'],state['port'])
+        write_state('trusttunnel',state)
+    except Exception:
+        atomic(file,old)
+        if active: subprocess.run(['systemctl','restart',TRUST_UNIT],check=False,capture_output=True,timeout=20)
+        raise
+    if not remove and active: return trust_export(state,name)
+    return None
+
+def awg_render(state):
+    result=f"""[Interface]
+PrivateKey = {state['private']}
+Address = 10.79.0.1/24
+ListenPort = {state['port']}
+"""
+    for c in state['clients']:
+        result+=f"\n[Peer]\nPublicKey = {c['public']}\nPresharedKey = {c['psk']}\nAllowedIPs = {c['address']}\n"
+    return result
+
+def awg_apply(state,first=False):
+    if not package_installed('awg') or not package_installed('awg-quick'): raise ValueError('Установите совместимый AmneziaWG.')
+    old=AWG_CONFIG.read_bytes() if AWG_CONFIG.exists() else None
+    if first and old is not None: raise ValueError('Обнаружен существующий конфиг; не перезаписываем.')
+    if not first and old is None: raise ValueError('Управляемый конфиг отсутствует.')
+    atomic(AWG_CONFIG,awg_render(state).encode())
+    try:
+        if first:
+            cmd('systemctl','enable','--now',AWG_UNIT)
+        elif system_active(AWG_UNIT):
+            cmd('systemctl','restart',AWG_UNIT)
+        if first and not system_active(AWG_UNIT): raise ValueError('AmneziaWG не запущен.')
+        write_state('amneziawg',state)
+    except Exception:
+        if old is None:
+            subprocess.run(['systemctl','disable','--now',AWG_UNIT],check=False,capture_output=True,timeout=20)
+            AWG_CONFIG.unlink(missing_ok=True)
+        else:
+            atomic(AWG_CONFIG,old)
+            subprocess.run(['systemctl','restart',AWG_UNIT],check=False,capture_output=True,timeout=20)
+        raise
+
+def awg_add(state,name,host,first=False):
+    if any(c['name']==name for c in state['clients']) or len(state['clients'])>=100: raise ValueError('Имя занято или достигнут лимит.')
+    used={c['address'] for c in state['clients']}
+    address=next((f'10.79.0.{n}/32' for n in range(2,255) if f'10.79.0.{n}/32' not in used),None)
+    if address is None: raise ValueError('Адреса исчерпаны.')
+    private,public=protocols.keypair();psk=protocols.b64(secrets.token_bytes(32))
+    state['clients'].append({'name':name,'public':public,'psk':psk,'address':address})
+    awg_apply(state,first)
+    content=f"""[Interface]
+PrivateKey = {private}
+Address = {address}
+
+[Peer]
+PublicKey = {protocols.public_key(state['private'])}
+PresharedKey = {psk}
+Endpoint = {protocols.endpoint(host,state['port'])}
+AllowedIPs = 10.79.0.0/24
+PersistentKeepalive = 25
+"""
+    return {'filename':name+'.conf','content':content,'once':True}
+
+def outline_settings():
+    path=ROOT/OUTLINE_FILE
+    return json.loads(path.read_text()) if path.exists() else None
+
+def configure_outline(url,fingerprint):
+    if not isinstance(url,str) or len(url)>512 or not isinstance(fingerprint,str): raise ValueError('Некорректный адрес API.')
+    u=urllib.parse.urlsplit(url)
+    pin=fingerprint.replace(':','').lower()
+    if u.scheme!='https' or not u.hostname or not u.port or u.username or u.password or u.query or u.fragment or not re.fullmatch(r'/[A-Za-z0-9_-]{16,128}/?',u.path) or not re.fullmatch(r'[a-f0-9]{64}',pin):
+        raise ValueError('Нужны apiUrl и certSha256 из установленного Outline Server.')
+    # Intentionally connect only to localhost; no browser-visible admin token.
+    settings={'port':u.port,'path':u.path.rstrip('/'),'pin':pin}
+    outline_call(settings,'GET','/server')
+    atomic(ROOT/OUTLINE_FILE,json.dumps(settings).encode())
+    return {'ok':True,'message':'Локальный Outline API проверен по SHA256 сертификата.'}
+
+def outline_call(settings,method,path,body=None):
+    if not re.fullmatch(r'/server|/access-keys(?:/[0-9A-Za-z_-]{1,64})?',path): raise ValueError('Операция API не разрешена.')
+    if method not in ('GET','POST','DELETE'): raise ValueError('Неизвестная операция.')
+    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT);ctx.check_hostname=False;ctx.verify_mode=ssl.CERT_NONE
+    conn=http.client.HTTPSConnection('127.0.0.1',settings['port'],timeout=5,context=ctx)
+    try:
+        conn.connect()
+        if not hmac.compare_digest(hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest(),settings['pin']):
+            raise ValueError('Сертификат Outline не соответствует отпечатку.')
+        conn.request(method,settings['path']+path,body=json.dumps(body) if body is not None else None,headers={'Content-Type':'application/json'})
+        response=conn.getresponse();data=response.read(500001)
+        if not 200<=response.status<300 or len(data)>500000: raise ValueError('Outline API: HTTP '+str(response.status))
+        return json.loads(data) if data else {}
+    finally: conn.close()
+
+def outline_action(request):
+    if request.get('operation')=='configure':
+        return configure_outline(request.get('url'),request.get('fingerprint'))
+    settings=outline_settings()
+    if not settings: raise ValueError('Подключите локальный Outline Server.')
+    action=request.get('operation')
+    if action=='create':
+        result=outline_call(settings,'POST','/access-keys',{'name':protocols.label(request.get('name'))})
+        return {'ok':True,'export':{'filename':'','content':result['accessUrl']},'message':'Ключ Outline создан.'}
+    key=request.get('name')
+    if not isinstance(key,str) or not re.fullmatch(r'[0-9A-Za-z_-]{1,64}',key): raise ValueError('Неизвестный ID ключа.')
+    if action=='revoke':
+        outline_call(settings,'DELETE','/access-keys/'+key)
+        return {'ok':True,'message':'Ключ Outline отозван.'}
+    if action=='export':
+        data=outline_call(settings,'GET','/access-keys')
+        row=next((x for x in data.get('accessKeys',[]) if str(x.get('id'))==key),None)
+        if not row: raise ValueError('Ключ не найден.')
+        return {'ok':True,'export':{'filename':'','content':row['accessUrl']}}
+    raise ValueError('Неизвестная операция.')
+
+def status():
+    result=[]
+    for kind,unit,available in [('openvpn',OPENVPN_UNIT,package_installed('openvpn')),
+                                ('amneziawg',AWG_UNIT,package_installed('awg') and package_installed('awg-quick')),
+                                ('trusttunnel',TRUST_UNIT,TRUST_BINARY.is_file())]:
+        state=read_state(kind)
+        result.append({'kind':kind,'installed':available,'configured':bool(state),'active':system_active(unit),
+                       'port':state.get('port') if state else None,'clients':[{'name':x['name'],'address':x.get('address',''),'expires':x.get('expires','')} for x in state.get('clients',[])] if state else [],
+                       'install':install_state(kind)})
+    outline={'kind':'outline','configured':False,'clients':[]}
+    settings=outline_settings()
+    if settings:
+        outline['configured']=True
+        try:
+            data=outline_call(settings,'GET','/access-keys')
+            outline['active']=True
+            outline['clients']=[{'name':str(x.get('id')),'label':x.get('name',''),'port':x.get('port')} for x in data.get('accessKeys',[])]
+        except (ValueError,OSError,http.client.HTTPException):
+            outline['active']=False;outline['error']='Локальный Outline API недоступен или сертификат изменился.'
+    result.append(outline)
+    return result
+
+def action(request,host,certs):
+    kind=request.get('kind');operation=request.get('operation')
+    if kind=='outline': return outline_action(request)
+    if kind not in INSTALLABLE: raise ValueError('Неизвестный движок.')
+    if operation=='install': return start_install(kind)
+    state=read_state(kind)
+    if operation in ('start','stop'):
+        if not state: raise ValueError('Экземпляр не настроен.')
+        unit={'openvpn':OPENVPN_UNIT,'amneziawg':AWG_UNIT,'trusttunnel':TRUST_UNIT}[kind]
+        cmd('systemctl','enable' if operation=='start' else 'disable','--now',unit)
+        return {'ok':True,'message':'Состояние службы изменено.'}
+    name=protocols.label(request.get('name'))
+    export=None
+    if operation=='create':
+        if state: raise ValueError('Служба уже настроена.')
+        port=protocols.valid_port(request.get('port'));protocols.endpoint(host,port)
+        if kind=='openvpn':
+            start_openvpn(port);export=openvpn_add(read_state(kind),name,host)
+        elif kind=='amneziawg':
+            port_available(port)
+            if not package_installed('awg') or not package_installed('awg-quick'): raise ValueError('Установите совместимый AmneziaWG.')
+            export=awg_add({'port':port,'private':protocols.keypair()[0],'clients':[]},name,host,True)
+        else:
+            cert=next((c['name'] for c in certs if host in c.get('domains',[])),None)
+            if not cert: raise ValueError('Нет сертификата Certbot для публичного домена.')
+            export=start_trust(port,host,cert,name)
+    elif not state: raise ValueError('Экземпляр не настроен.')
+    elif operation=='add_peer':
+        if kind=='openvpn': export=openvpn_add(state,name,host)
+        elif kind=='amneziawg': export=awg_add(state,name,host)
+        else: export=trust_modify(state,name)
+    elif operation=='revoke_peer':
+        if kind=='openvpn': openvpn_revoke(state,name)
+        elif kind=='amneziawg':
+            client=next((x for x in state['clients'] if x['name']==name),None)
+            if not client: raise ValueError('Клиент не найден.')
+            state['clients'].remove(client);awg_apply(state)
+        else: trust_modify(state,name,True)
+    elif operation=='export_peer' and kind=='trusttunnel': export=trust_export(state,name)
+    else: raise ValueError('Неизвестная операция.')
+    return {'ok':True,'message':'Изменения сохранены.','export':export}
+
+if __name__=='__main__':
+    import sys
+    if os.geteuid()!=0 or len(sys.argv)!=3 or sys.argv[1]!='--install' or sys.argv[2] not in INSTALLABLE:
+        raise SystemExit('Invalid arguments')
+    install(sys.argv[2])
