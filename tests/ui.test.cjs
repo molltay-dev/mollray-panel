@@ -330,3 +330,32 @@ test('subscription form saves limits and local Happ fallback requests selected f
  assert.deepEqual(JSON.parse(calls.find(c=>c.url==='api/subscription/crypto').options.body),{id:'one',provider:'happ4',format:'json'});
  }finally{dom.window.close()}
 });
+
+
+test('DNS/Psiphon tab applies independently selected inbound tags',async()=>{
+ const data={ok:true,revision:'abc',servers:['1.1.1.1'],dnsTags:['test'],psiphonTags:[],inbounds:['test','other'],psiphon:{configured:true,state:'active',outbound:{settings:{servers:[{address:'127.0.0.1',port:1080}]}}},provision:{active:false,components:{}}};
+ const {dom,d,button,field,change,calls}=await setup(config,{'api/egress':data},'DNS / Psiphon');
+ try{
+ await waitFor(()=>button('Применить DNS / Psiphon'));
+ const editor=d.querySelector('[aria-label="DNS серверы"]');editor.value='https://dns.google/dns-query';
+ change(field('Изменить глобальный DNS'),'true');
+ const groups=d.querySelectorAll('fieldset');
+ groups[1].querySelectorAll('input')[1].checked=true;
+ button('Применить DNS / Psiphon').click();
+ const call=await waitFor(()=>calls.find(c=>c.url==='api/egress/apply'));
+ assert.deepEqual(JSON.parse(call.options.body),{revision:'abc',servers:['https://dns.google/dns-query'],replaceDns:true,dnsTags:['test'],psiphonTags:['other']});
+ await waitFor(()=>d.querySelector('#alert').textContent==='Готово');
+ }finally{dom.window.close()}
+});
+test('WEB tab shows real provisioning failure and offers retry',async()=>{
+ const data={ok:true,telemtWeb:{configured:false},provision:{active:false,components:{web:{state:'failed',message:'DNS error'}}}};
+ const {dom,d,button,calls}=await setup(config,{'api/integrations':data},'WEB Proxy');
+ try{
+ await waitFor(()=>button('Установить / восстановить компоненты'));
+ assert.match(d.querySelector('#view').textContent,/DNS error/);
+ button('Установить / восстановить компоненты').click();
+ const call=await waitFor(()=>calls.find(c=>c.url==='api/integrations/start'));
+ assert.deepEqual(JSON.parse(call.options.body),{});
+ await waitFor(()=>d.querySelector('#alert').textContent==='Готово');
+ }finally{dom.window.close()}
+});
