@@ -62,16 +62,17 @@ def load():
         raise SubscriptionError('Повреждён реестр подписок.')
     return value
 
-def publish(records):
+def publish(records, path=None):
     """Atomic replacement: no partial feeds or private Xray keys."""
+    path=STATE if path is None else path
     data=json.dumps(records,ensure_ascii=False,separators=(',',':')).encode()
     if len(data)>2_000_000:
         raise SubscriptionError('Реестр подписок слишком велик.')
     group=grp.getgrnam('mollray').gr_gid
-    STATE.parent.mkdir(mode=0o750,parents=True,exist_ok=True)
-    os.chown(STATE.parent,0,group)
-    os.chmod(STATE.parent,0o750)
-    fd,tmp=tempfile.mkstemp(prefix='.feeds-',dir=STATE.parent)
+    path.parent.mkdir(mode=0o750,parents=True,exist_ok=True)
+    os.chown(path.parent,0,group)
+    os.chmod(path.parent,0o750)
+    fd,tmp=tempfile.mkstemp(prefix='.feeds-',dir=path.parent)
     try:
         with os.fdopen(fd,'wb') as stream:
             stream.write(data)
@@ -79,7 +80,7 @@ def publish(records):
             os.fsync(stream.fileno())
         os.chown(tmp,0,group)
         os.chmod(tmp,0o640)
-        os.replace(tmp,STATE)
+        os.replace(tmp,path)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -318,6 +319,10 @@ def mutate(config,records,request,domain,panel_path):
     if type(enabled) is not bool: raise SubscriptionError('Некорректный статус подписки.')
     record=dict(old or {'id':uuid.uuid4().hex,'uuid':str(uuid.uuid4()),'password':secrets.token_hex(24)})
     record.update(name=name.strip(),path=path,tags=tags,enabled=enabled,**limits_for(request,old))
+    if 'routeProfile' in request or 'routeOverrides' in request:
+        record.update(route_assignment(request,old or {},tags))
+    elif 'routeOverrides' in record:
+        record['routeOverrides']={k:v for k,v in record['routeOverrides'].items() if k in tags}
     if old: remove_clients(config,old)
     if not limit_reason(record): attach_clients(config,record)
     return [r for r in records if r is not old]+[record]
@@ -400,8 +405,9 @@ def project(config,records,domain,key_lookup):
     return result
 
 def admin_list(config,records,domain):
-    keys=('id','uuid','name','path','tags','enabled','count','missing','trafficGb','expires','hwidLimit','ipLimit','usageUp','usageDown','onlineIps','statsAvailable','statsUpdated')
+    keys=('id','uuid','name','path','tags','enabled','count','missing','trafficGb','expires','hwidLimit','ipLimit','usageUp','usageDown','onlineIps','statsAvailable','statsUpdated','routeProfile','routeOverrides')
     return {'ok':True,'domain':domain,'inbounds':inventory_all(config),
+            'routeProfiles':list_profiles(),
             'subscriptions':[dict({k:r.get(k) for k in keys},url='https://'+domain+r['path'],limitReason=limit_reason(r),deviceCount=len(r.get('devices',[]))) for r in records]}
 
 
@@ -466,5 +472,152 @@ def client_config_from_link(link):
 
 def json_feed(record):
     links=base64.b64decode(record['feed'],validate=True).decode().splitlines()
-    return json.dumps([client_config_from_link(link) for link in links if link],
-                      ensure_ascii=False,separators=(',',':')).encode('utf-8')
+    profiles=profile_map() if record.get('routeProfile') or record.get('routeOverrides') else {}
+    result=[]
+    for link in links:
+        if not link: continue
+        config=client_config_from_link(link)
+        tag=config['remarks']
+        key=(record.get('routeOverrides') or {}).get(tag,record.get('routeProfile') or '')
+        if key:
+            if key not in profiles: raise SubscriptionError('Профиль маршрутизации не найден.')
+            apply_client_profile(config,profiles[key])
+        result.append(config)
+    return json.dumps(result,ensure_ascii=False,separators=(',',':')).encode('utf-8')
+
+
+# Client routing profiles are independent of the server routing configuration.
+# Built-ins use explicit domain suffixes, so they do not depend on geosite data.
+GOV_RU=['gosuslugi.ru','nalog.ru','gov.ru','mos.ru','sfr.gov.ru']
+GOV_CH=['admin.ch','ch.ch','fedlex.admin.ch']
+SOCIAL=['telegram.org','t.me','vk.com','ok.ru','instagram.com','facebook.com']
+TELEGRAM=['telegram.org','t.me','telegram.me','telegra.ph','telesco.pe']
+ACTIONS=('Direct','Block','Redirect','Proxy')
+
+def builtin_profiles():
+    def row(action,domains):
+        return {'action':action,'domains':['domain:'+x.encode('idna').decode('ascii') for x in domains],'ips':[]}
+    return [
+        {'id':'ru','name':'RU — локальные сервисы','default':'Proxy','rules':[row('Direct',['ru','рф','su']+GOV_RU)],'updated':1797465600},
+        {'id':'ch','name':'CH — Швейцария','default':'Proxy','rules':[row('Direct',['ch']+GOV_CH)],'updated':1797465600},
+        {'id':'gov','name':'Госсайты RU / CH','default':'Proxy','rules':[row('Direct',GOV_RU+GOV_CH)],'updated':1797465600},
+        {'id':'social','name':'Социальные сети','default':'Direct','rules':[row('Proxy',SOCIAL)],'updated':1797465600},
+        {'id':'telegram','name':'Только домены Telegram (JSON)','default':'Block','rules':[row('Proxy',TELEGRAM)],'updated':1797465600},
+    ]
+
+def profile_path():
+    return STATE.with_name('routing-profiles.json')
+
+def list_profiles():
+    file=profile_path()
+    custom=json.loads(file.read_text()) if file.exists() else []
+    if not isinstance(custom,list) or len(custom)>40: raise SubscriptionError('Повреждён реестр маршрутов.')
+    return [dict(x,builtin=True) for x in builtin_profiles()]+custom
+
+def profile_map():
+    return {p['id']:p for p in list_profiles()}
+
+def normalize_profile(request):
+    from egress import domain_list,ip_list
+    name=request.get('name')
+    if not isinstance(name,str) or not name.strip() or len(name)>80 or any(ord(c)<32 for c in name):
+        raise SubscriptionError('Имя профиля: 1–80 символов.')
+    default=request.get('default','Proxy')
+    if default not in ('Direct','Block','Proxy'): raise SubscriptionError('Недопустимый маршрут по умолчанию.')
+    rules=request.get('rules')
+    if not isinstance(rules,list) or len(rules)>30: raise SubscriptionError('Не более 30 правил.')
+    result=[]
+    for rule in rules:
+        if not isinstance(rule,dict) or rule.get('action') not in ACTIONS: raise SubscriptionError('Неизвестное действие.')
+        domains=domain_list(rule.get('domains',[]));ips=ip_list(rule.get('ips',[]))
+        if not domains and not ips: raise SubscriptionError('Укажите домены или IP.')
+        item={'action':rule['action'],'domains':domains,'ips':ips}
+        if item['action']=='Redirect':
+            # Client-side redirect is an explicit host:port override; no shell or URL.
+            target=rule.get('target','')
+            if not isinstance(target,str) or len(target)>260: raise SubscriptionError('Redirect: host:port.')
+            try:
+                parsed=urllib.parse.urlsplit('//'+target)
+                if not parsed.hostname or not parsed.port or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
+                    raise ValueError()
+                import ipaddress
+                try: ipaddress.ip_address(parsed.hostname)
+                except ValueError: domain_list([parsed.hostname])
+                if any(c.isspace() for c in target): raise ValueError()
+            except ValueError as error: raise SubscriptionError('Redirect: host:port, IPv6 в скобках.') from error
+            item['target']=target
+        result.append(item)
+    profile={'name':name.strip(),'default':default,'rules':result}
+    if len(json.dumps(profile,ensure_ascii=True))>2400: raise SubscriptionError('Профиль слишком велик для заголовка подписки.')
+    return profile
+
+def save_profile(request,records):
+    profiles=list_profiles()
+    custom=[p for p in profiles if not p.get('builtin')]
+    key=request.get('id')
+    old=next((p for p in custom if p['id']==key),None)
+    action=request.get('operation')
+    if action=='delete':
+        if old is None: raise SubscriptionError('Персональный профиль не найден.')
+        if any(r.get('routeProfile')==key or key in (r.get('routeOverrides') or {}).values() for r in records):
+            raise SubscriptionError('Профиль используется подпиской. Сначала измените назначение.')
+        custom.remove(old)
+    elif action in ('create','edit'):
+        if action=='edit' and old is None: raise SubscriptionError('Персональный профиль не найден.')
+        if action=='create' and len(custom)>=40: raise SubscriptionError('Достигнут лимит профилей.')
+        profile=normalize_profile(request)
+        profile.update(id=old['id'] if old else uuid.uuid4().hex,updated=max(int(time.time()),(old or {}).get('updated',0)+1))
+        if old: custom[custom.index(old)]=profile
+        else: custom.append(profile)
+    else: raise SubscriptionError('Неизвестная операция.')
+    publish(custom,profile_path())
+    return {'ok':True,'profiles':list_profiles(),'message':'Профили маршрутизации сохранены.'}
+
+def route_assignment(request,old,tags):
+    profiles=profile_map()
+    key=request.get('routeProfile',old.get('routeProfile') or '')
+    overrides=request.get('routeOverrides',old.get('routeOverrides') or {})
+    if not isinstance(key,str) or key and key not in profiles: raise SubscriptionError('Неизвестный профиль подписки.')
+    if not isinstance(overrides,dict): raise SubscriptionError('Некорректные переопределения.')
+    for tag,value in overrides.items():
+        if tag not in tags or not isinstance(value,str) or value and value not in profiles:
+            raise SubscriptionError('Неизвестный профиль или inbound.')
+    return {'routeProfile':key,'routeOverrides':overrides}
+
+def apply_client_profile(config,profile):
+    # Outbound names are local to the generated client config.
+    out=config['outbounds']
+    out.extend([{'tag':'direct','protocol':'freedom'},{'tag':'block','protocol':'blackhole'}])
+    rules=[]
+    for index,row in enumerate(profile['rules']):
+        action=row['action']
+        tag=action.lower()
+        if action=='Redirect':
+            tag='redirect-'+str(index)
+            out.append({'tag':tag,'protocol':'freedom','settings':{'redirect':row['target']}})
+        # Domain and IP categories are alternatives, rather than a conjunction.
+        for key,source in [('domain','domains'),('ip','ips')]:
+            if row[source]: rules.append({'type':'field',key:row[source],'outboundTag':tag})
+    rules.append({'type':'field','network':'tcp,udp','outboundTag':profile['default'].lower()})
+    config['routing']={'domainStrategy':'IPOnDemand' if any(r.get('ip') for r in rules) else 'AsIs','rules':rules}
+    for inbound in config.get('inbounds',[]):
+        inbound['sniffing']={'enabled':True,'destOverride':['http','tls','quic'],'routeOnly':True}
+    return config
+
+def ordinary_routing(record,provider='happ'):
+    """One grouped profile per ordinary subscription; reject unsupported semantics."""
+    key=record.get('routeProfile') or ''
+    if any(v!=key for v in (record.get('routeOverrides') or {}).values()):
+        raise SubscriptionError('Разные профили отдельных конфигов требуют JSON-подписку.')
+    if not key: return None
+    profile=profile_map().get(key)
+    if not profile: raise SubscriptionError('Профиль не найден.')
+    if profile['default']=='Block' or any(r['action']=='Redirect' for r in profile['rules']):
+        raise SubscriptionError('Redirect и Block по умолчанию требуют JSON-подписку.')
+    data={'Name':'mollray '+profile['name'],'GlobalProxy':str(profile['default']=='Proxy').lower(),
+          'LastUpdated':str(profile['updated']),'DomainStrategy':'IPOnDemand' if any(r['ips'] for r in profile['rules']) else 'AsIs'}
+    for action in ('Direct','Proxy','Block'):
+        data[action+'Sites']=list(dict.fromkeys(x for r in profile['rules'] if r['action']==action for x in r['domains']))
+        data[action+'Ip']=list(dict.fromkeys(x for r in profile['rules'] if r['action']==action for x in r['ips']))
+    payload=base64.b64encode(json.dumps(data,ensure_ascii=False,separators=(',',':')).encode()).decode()
+    return ('incy' if provider=='incy' else 'happ')+'://routing/onadd/'+payload
