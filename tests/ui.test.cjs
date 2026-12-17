@@ -254,7 +254,8 @@ test('per-inbound JSON editor preserves other inbounds, outbounds and routing',a
  assert.deepEqual(applied.inbounds[1],input.inbounds[1]);
  assert.deepEqual(applied.outbounds,input.outbounds);
  assert.deepEqual(applied.routing,input.routing);
- await waitFor(()=>d.querySelector('#alert').textContent==='Готово');
+ await waitFor(()=>d.querySelector('.inbound-form').hidden);
+ assert.equal(d.querySelector('#alert').textContent,'Готово');
  }finally{dom.window.close()}
 });
 test('subscription picker shows all rows, selects every compatible row across search and clears selection',async()=>{
