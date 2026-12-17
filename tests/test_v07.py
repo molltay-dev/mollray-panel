@@ -157,3 +157,34 @@ class ProvisionTests(unittest.TestCase):
         with patch.object(provision,'psiphon_endpoint',return_value=('127.0.0.1',1080)),patch.object(provision,'active',return_value=True),patch.object(provision,'psiphon_probe',side_effect=provision.ProvisionError('no tunnel')) as probe,patch.object(provision.time,'sleep'):
             with self.assertRaises(provision.ProvisionError):provision.wait_psiphon()
             self.assertEqual(probe.call_count,5)
+
+
+    @unittest.skipUnless(__import__('os').environ.get('MOLLRAY_TEST_TELEMT'),'real Telemt binary not configured')
+    def test_real_telemt_authenticates_web_recovery_at_nested_path(self):
+        import os
+        import socket
+        import subprocess
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            site=root/'site';site.mkdir()
+            (site/'index.html').write_text('<html>Test site</html>')
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1',0))
+                port=sock.getsockname()[1]
+            cfg=root/'web.toml'
+            cfg.write_text(provision.make_web_config(DOMAIN,'8.8.8.8',port,PATH,'a'*32).replace('/var/www/mollray',str(site)))
+            with (root/'telemt.log').open('wb') as log:
+                process=subprocess.Popen([os.environ['MOLLRAY_TEST_TELEMT'],'run',str(cfg)],cwd=root,stdout=log,stderr=subprocess.STDOUT)
+                try:
+                    provision.wait_web(port,DOMAIN,PATH,'a'*32)
+                    self.assertIsNone(process.poll())
+                except Exception:
+                    # Do not expose recovery capabilities or user secrets from live VPS;
+                    # this isolated fixture contains only synthetic credentials.
+                    print((root/'telemt.log').read_text(errors='replace')[-6000:])
+                    raise
+                finally:
+                    process.terminate()
+                    try: process.wait(timeout=5)
+                    except subprocess.TimeoutExpired: process.kill();process.wait()
