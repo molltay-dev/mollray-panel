@@ -115,6 +115,52 @@ class SubscriptionTests(unittest.TestCase):
         tags={i['tag'] for i in subs.inventory(cfg)}
         self.assertEqual(tags,{'trojan','vmess'})
         with self.assertRaises(subs.SubscriptionError):create_record(cfg,['raw'])
+    def test_inventory_all_shows_unavailable_inbounds_with_reasons(self):
+        cfg=config()
+        cfg['inbounds'][0]['streamSettings']['security']='none'
+        cfg['inbounds'].append({'tag':'socks','protocol':'socks','port':9000})
+        rows=subs.admin_list(cfg,[],DOMAIN)['inbounds']
+        self.assertEqual(len(rows),5)
+        self.assertFalse(rows[0]['eligible'])
+        self.assertIn('защиту',rows[0]['reason'])
+        self.assertFalse(rows[-1]['eligible'])
+        self.assertTrue(rows[1]['eligible'])
+        self.assertEqual({i['tag'] for i in subs.inventory(cfg)},{'ws','trojan','vmess'})
+    def test_subscription_can_select_more_than_30_inbounds(self):
+        cfg=config()
+        template=cfg['inbounds'][1]
+        cfg['inbounds']=[dict(copy.deepcopy(template),tag='node-'+str(i),port=10000+i) for i in range(45)]
+        records=create_record(cfg,[i['tag'] for i in cfg['inbounds']])
+        result=subs.project(cfg,records,DOMAIN,lambda private:PUB)
+        self.assertEqual(result[0]['count'],45)
+        self.assertEqual(len(json.loads(subs.json_feed(result[0]))),45)
+    def test_json_feed_has_only_client_config_and_no_server_secrets(self):
+        cfg=config()
+        record=subs.project(cfg,create_record(cfg),DOMAIN,lambda private:PUB)[0]
+        body=subs.json_feed(record)
+        profiles=json.loads(body)
+        self.assertEqual(len(profiles),4)
+        self.assertNotIn(KEY.encode(),body)
+        self.assertNotIn(EXISTING.encode(),body)
+        self.assertNotIn(b'existing-secret',body)
+        self.assertNotIn(b'privateKey',body)
+        self.assertEqual(profiles[0]['remarks'],'raw')
+        self.assertEqual(profiles[0]['inbounds'][0]['listen'],'127.0.0.1')
+        self.assertEqual(profiles[0]['outbounds'][0]['streamSettings']['realitySettings']['password'],PUB)
+        self.assertEqual(profiles[0]['outbounds'][0]['settings']['vnext'][0]['users'][0]['flow'],'xtls-rprx-vision')
+        self.assertEqual(profiles[1]['outbounds'][0]['streamSettings']['wsSettings']['path'],'/ws')
+        self.assertTrue(profiles[2]['outbounds'][0]['streamSettings']['grpcSettings']['multiMode'])
+        self.assertEqual(profiles[3]['outbounds'][0]['protocol'],'vmess')
+    def test_vmess_xhttp_and_grpc_parameters_preserved(self):
+        cfg=config()
+        vm=cfg['inbounds'][-1]
+        for transport,settings in [('xhttp',{'path':'/test','host':DOMAIN,'mode':'stream-up'}),('grpc',{'serviceName':'api','authority':DOMAIN,'multiMode':True})]:
+            with self.subTest(transport=transport):
+                node=copy.deepcopy(vm)
+                node['streamSettings']={'network':transport,'security':'tls',transport+'Settings':settings}
+                link=subs.build_link(node,{'id':EXISTING},DOMAIN,lambda private:PUB)
+                result=subs.client_config_from_link(link)['outbounds'][0]['streamSettings']
+                self.assertEqual(result[transport+'Settings'],settings)
     def test_atomic_publish_restricted_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
             state=Path(tmp)/'data'/'feeds.json'
@@ -160,6 +206,29 @@ class PublicWebTests(unittest.TestCase):
             self.assertEqual(code,404)
         code,_,_=self.call('GET',self.record['path'])
         self.assertEqual(code,404)
+    def test_json_public_feed_and_head_and_existing_base64(self):
+        headers={'X-MollRay-Public':'1'}
+        path=self.record['path']+'?format=json'
+        code,response,body=self.call('GET',path,headers=headers)
+        self.assertEqual(code,200)
+        self.assertTrue(response['Content-Type'].startswith('application/json'))
+        self.assertEqual(response['Cache-Control'],'no-store')
+        self.assertEqual(json.loads(body),json.loads(subs.json_feed(self.record)))
+        code,response,body=self.call('HEAD',path,headers=headers)
+        self.assertEqual((code,body),(200,b''))
+        self.assertTrue(response['Content-Type'].startswith('application/json'))
+        code,_,body=self.call('GET',self.record['path'],headers=headers)
+        self.assertEqual(body.decode(),self.record['feed'])
+        code,_,_=self.call('GET',path)
+        self.assertEqual(code,404)
+        code,_,_=self.call('GET','/abc/xyz/api/xray?format=json',headers=headers)
+        self.assertEqual(code,404)
+    def test_incy_json_url_can_be_decrypted(self):
+        from incy_link_encoder import decrypt_link
+        result=self.module.encrypted_subscription({'id':self.record['id'],'provider':'incy','format':'json'})
+        self.assertEqual(decrypt_link(result['link']).url,'https://'+DOMAIN+self.record['path']+'?format=json')
+        with self.assertRaises(ValueError):
+            self.module.encrypted_subscription({'id':self.record['id'],'provider':'incy','format':'invalid'})
     def test_incy_real_official_encoder(self):
         from incy_link_encoder import decrypt_link
         result=self.module.encrypted_subscription({'id':self.record['id'],'provider':'incy'})

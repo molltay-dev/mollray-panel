@@ -13,7 +13,7 @@ async function act(fn,success){if(busy)return;busy=true;clearFlash();try{const r
 function loading(){return create('p','Загрузка данных с VPS…','muted')}
 function root(){const view=create('div');view.append(loading());$('view').replaceChildren(view);return view}
 function selectPage(next){if(!routes[next])return;if(leaveGuard&&!leaveGuard())return;leaveGuard=null;page=next;clearFlash();render()}
-function navigation(){const nav=$('nav');nav.replaceChildren();for(const [key,label] of Object.entries(routes))nav.append(button(label,()=>selectPage(key),page===key?'active':''))}
+function navigation(){const nav=$('nav');nav.replaceChildren();for(const [key,label] of Object.entries(routes)){if(key==='xray')continue;nav.append(button(label,()=>selectPage(key),page===key||(page==='xray'&&key==='inbounds')?'active':''))}}
 function bytes(value){
  if(!Number.isFinite(value))return '—';
  let i=0,n=value;const units=['Б','КиБ','МиБ','ГиБ','ТиБ'];
@@ -105,7 +105,7 @@ async function overview(){
  }
  await tick();
 }
-async function xray(){const view=root();try{const data=await request('xray');const box=create('section',undefined,'box');box.append(create('div','Xray Core / конфигурация','tag'),create('h2','Редактор config.json'),create('p','Изменения сохраняются на VPS только после проверки ядром. Перед записью создаётся резервная копия, при ошибке запуска выполняется откат.','muted'));let revision=data.revision;const editor=create('textarea',undefined,'editor');editor.value=data.content;editor.spellcheck=false;editor.setAttribute('aria-label','Xray config.json');const controls=create('div',undefined,'toolbar');const output=create('div','Правки пока не применены.','log');output.setAttribute('aria-live','polite');const test=button('✓ Проверить конфиг',async()=>{const result=await act(()=>request('xray/validate','POST',{content:editor.value}));if(result)output.textContent=result.message||'Xray: конфигурация корректна.'});const apply=button('Применить и перезапустить',async()=>{if(!confirm('Применить изменённый Xray JSON и перезапустить Xray? Активные соединения могут оборваться.'))return;const result=await act(()=>request('xray/apply','POST',{content:editor.value,revision}));if(result){revision=result.revision;output.textContent=result.message}},'primary');controls.append(test,apply);box.append(editor,controls,output);view.replaceChildren(box)}catch(error){view.replaceChildren(create('div',error.message,'notice'))}}
+async function xray(){const view=root();try{const data=await request('xray');const box=create('section',undefined,'box');box.append(button('← Подключения',()=>selectPage('inbounds')),create('h2','Полный config.json'),create('p','Изменения сохраняются на VPS только после проверки ядром. Перед записью создаётся резервная копия, при ошибке запуска выполняется откат.','muted'));let revision=data.revision,saved=data.content;const editor=create('textarea',undefined,'editor');editor.value=data.content;leaveGuard=()=>editor.value===saved||confirm('Закрыть несохранённый полный JSON?');editor.spellcheck=false;editor.setAttribute('aria-label','Xray config.json');const controls=create('div',undefined,'toolbar');const output=create('div','Правки пока не применены.','log');output.setAttribute('aria-live','polite');const test=button('✓ Проверить конфиг',async()=>{const result=await act(()=>request('xray/validate','POST',{content:editor.value}));if(result)output.textContent=result.message||'Xray: конфигурация корректна.'});const apply=button('Применить и перезапустить',async()=>{if(!confirm('Применить изменённый Xray JSON и перезапустить Xray? Активные соединения могут оборваться.'))return;const result=await act(()=>request('xray/apply','POST',{content:editor.value,revision}));if(result){revision=result.revision;saved=editor.value;output.textContent=result.message}},'primary');controls.append(test,apply);box.append(editor,controls,output);view.replaceChildren(box)}catch(error){view.replaceChildren(create('div',error.message,'notice'))}}
 async function services(){const view=root();try{const data=await request('status');const box=create('section',undefined,'box');box.append(create('h2','Управление службами'),create('p','Разрешены только Nginx, Xray и Telemt. Для Nginx доступна исключительно безопасная перезагрузка после nginx -t.','muted'));for(const [name,status] of Object.entries(data.services)){const row=create('div',undefined,'row');row.append(create('strong',names[name]||name),create('span',status,status==='active'?'pill up':'pill down'));const actions=create('div',undefined,'actions');const cmds=name==='nginx'?['reload']:['start','restart','stop'];for(const cmd of cmds){const labels={start:'Запустить',restart:'Перезапустить',stop:'Остановить',reload:'Проверить и перечитать'};actions.append(button(labels[cmd],async()=>{if(!confirm(labels[cmd]+' '+(names[name]||name)+'?'))return;const result=await act(()=>request('service','POST',{name,operation:cmd}));if(result)services()},cmd==='stop'?'danger':''))}row.append(actions);box.append(row)}view.replaceChildren(box)}catch(error){view.replaceChildren(create('div',error.message,'notice'))}}
 async function website(){const view=root();try{const data=await request('site');const box=create('section',undefined,'box');box.append(create('div','Nginx / статический сайт','tag'),create('h2','Редактор index.html'),create('p','Редактируется только /var/www/mollray/index.html. Системная конфигурация Nginx из браузера пока недоступна.','muted'));const editor=create('textarea',undefined,'editor');editor.value=data.content;editor.spellcheck=false;const controls=create('div',undefined,'toolbar');controls.append(button('Проверить Nginx',()=>act(()=>request('nginx/test','POST',{}))),button('Сохранить HTML',async()=>{if(!confirm('Перезаписать HTML сайта на VPS?'))return;await act(()=>request('site/save','POST',{content:editor.value}))},'primary'));box.append(editor,controls);view.replaceChildren(box)}catch(error){view.replaceChildren(create('div',error.message,'notice'))}}
 async function logs(){const view=root();const box=create('section',undefined,'box');const controls=create('div',undefined,'toolbar');const select=create('select');for(const s of ['nginx','xray','telemt','mollray-panel','mollray-agent']){const opt=create('option',s);opt.value=s;select.append(opt)}const output=create('pre','', 'log');const refresh=async()=>{output.textContent='Получение журнала…';try{const result=await request('logs?service='+encodeURIComponent(select.value));output.textContent=result.content||'Журнал пуст.'}catch(error){output.textContent=error.message}};controls.append(select,button('↻ Обновить журнал',refresh));select.onchange=refresh;box.append(create('h2','Журналы сервисов'),create('p','Последние 75 строк. Секреты могут встречаться в журналах сторонних сервисов — не публикуйте их.','muted'),controls,output);view.replaceChildren(box);await refresh()}
@@ -155,19 +155,42 @@ async function subscriptionPage(){
  const name=field(grid,'Имя',record?.name||'');
  const path=field(grid,'Публичный путь',record?.path||'');path.placeholder='/v2/api/случайные 15 символов';
  const enabled=field(grid,'Состояние',String(record?.enabled??true),['true','false']);
+ enabled.options[0].textContent='Включена';enabled.options[1].textContent='Отключена';
  form.append(grid,create('p','Пустой путь создаёт случайный адрес /v2/api/…; можно задать собственный полный путь, последний сегмент 10–64 латинских символа/цифры. Не используйте предсказуемые токены.','muted'));
- const checks=create('div',undefined,'subscription-checks');
- const selected=new Set(record?.tags||[]);
+ const picker=create('div',undefined,'subscription-picker');
+ const search=field(picker,'Поиск inbound','');search.placeholder='Название, протокол, порт, транспорт';
+ const selectControls=create('div',undefined,'subscription-select-toolbar');
+ const count=create('strong','','muted');
+ const checks=create('div',undefined,'subscription-checks');checks.setAttribute('role','group');checks.setAttribute('aria-label','Входящие подключения');
+ const selected=new Set(record?.tags||[]),rows=[];
  for(const inbound of data.inbounds){
- const label=create('label',undefined,'subscription-choice'),input=create('input');input.type='checkbox';input.value=inbound.tag;input.checked=selected.has(inbound.tag);
- label.append(input,create('span',inbound.tag+' · '+inbound.protocol+' / '+inbound.network+' / '+inbound.security+' :'+inbound.port));
- checks.append(label)
+ const label=create('label',undefined,'subscription-choice'),input=create('input');input.type='checkbox';input.value=inbound.tag;
+ input.disabled=inbound.eligible===false;input.checked=!input.disabled&&selected.has(inbound.tag);
+ const description=create('div',undefined,'subscription-description');
+ const title=(inbound.tag||'Без тега')+' · '+inbound.protocol+' / '+inbound.network+' / '+inbound.security+' :'+inbound.port;
+ description.append(create('span',title));
+ if(input.disabled){label.classList.add('unavailable');description.append(create('small',inbound.reason||'Не подходит для подписки','muted'))}
+ label.append(input,description);checks.append(label);
+ rows.push({label,input,text:(title+' '+(inbound.reason||'')).toLowerCase()});
+ input.addEventListener('change',updateCount);
  }
- if(!data.inbounds.length)checks.append(create('p','Нет совместимых VLESS, VMess или Trojan inbound. Сначала создайте и примените подключение.','notice'));
- form.append(create('h3','Входящие подключения'),checks,create('p','VLESS TCP/RAW + TLS/REALITY получает xtls-rprx-vision. На других транспортах Flow не добавляется.','muted'));
+ const compatible=rows.filter(row=>!row.input.disabled);
+ function updateCount(){
+ count.textContent='Выбрано '+compatible.filter(row=>row.input.checked).length+' из '+compatible.length+' доступных · всего '+rows.length;
+ }
+ selectControls.append(button('Выбрать все',()=>{for(const row of compatible)row.input.checked=true;updateCount()}),
+ button('Снять все',()=>{for(const row of compatible)row.input.checked=false;updateCount()}),count);
+ search.oninput=()=>{const q=search.value.trim().toLowerCase();for(const row of rows)row.label.hidden=!!q&&!row.text.includes(q)};
+ picker.append(selectControls,checks);
+ if(!rows.length)checks.append(create('p','В Xray пока нет входящих подключений. Создайте и примените inbound.','notice'));
+ else if(!compatible.length)picker.append(create('p','Ни один inbound не подходит для текущих форматов подписки. Причины указаны в списке.','notice'));
+ const missing=Array.from(selected).filter(tag=>!compatible.some(row=>row.input.value===tag));
+ if(missing.length)picker.append(create('p','При сохранении будут исключены недоступные inbound: '+missing.join(', '),'notice'));
+ updateCount();
+ form.append(create('h3','Входящие подключения'),picker,create('p','VLESS TCP/RAW + TLS/REALITY получает xtls-rprx-vision. На других транспортах Flow не добавляется.','muted'));
  const footer=create('div',undefined,'toolbar');
  footer.append(button('Сохранить подписку',async()=>{
- const tags=Array.from(checks.querySelectorAll('input:checked'),x=>x.value);
+ const tags=compatible.filter(row=>row.input.checked).map(row=>row.input.value);
  if(!name.value.trim()||!tags.length){flash('Введите имя и выберите хотя бы один inbound.',true);return}
  if(!confirm('Применить изменения и перезапустить Xray?'))return;
  const result=await act(()=>request('subscription/save','POST',{operation:record?'edit':'create',id:record?.id,name:name.value.trim(),path:path.value.trim(),enabled:enabled.value==='true',tags}));
@@ -180,19 +203,24 @@ async function subscriptionPage(){
  if(!record.enabled||!record.count){panel.append(create('p','Подписка не выдаёт действующих ключей.','notice'),button('Закрыть',()=>panel.remove()));view.append(panel);return}
  const output=create('textarea',undefined,'link');output.readOnly=true;output.value=record.url;
  const qr=create('img',undefined,'qr-code');qr.alt='QR подписки';qr.hidden=true;
+ let format='links';
+ const formatBox=create('div',undefined,'grid2'),formatInput=field(formatBox,'Формат содержимого','links',['links','json']);
+ formatInput.options[0].textContent='Base64 / обычные ссылки';formatInput.options[1].textContent='Xray JSON';
+ const url=()=>record.url+(format==='json'?'?format=json':'');
  function set(value){output.value=value;qr.hidden=true;qr.removeAttribute('src')}
+ formatInput.onchange=()=>{format=formatInput.value;set(url())};
  const controls=create('div',undefined,'toolbar');
- controls.append(button('Обычный HTTPS',()=>set(record.url)),button('Happ crypt5',async()=>{
+ controls.append(button('Обычный HTTPS',()=>set(url())),button('JSON подписка',()=>{formatInput.value='json';format='json';set(url())}),button('Happ crypt5',async()=>{
  if(!confirm('Для Happ URL подписки будет отправлен официальному сервису crypto.happ.su. Продолжить?'))return;
- const result=await act(()=>request('subscription/crypto','POST',{id:record.id,provider:'happ',consent:true}));
+ const result=await act(()=>request('subscription/crypto','POST',{id:record.id,provider:'happ',format,consent:true}));
  if(result&&panel.isConnected)set(result.link)
  }),button('INCY crypt1',async()=>{
- const result=await act(()=>request('subscription/crypto','POST',{id:record.id,provider:'incy'}));
+ const result=await act(()=>request('subscription/crypto','POST',{id:record.id,provider:'incy',format}));
  if(result&&panel.isConnected)set(result.link)
  }),button('Копировать',()=>navigator.clipboard.writeText(output.value).catch(e=>flash(e.message,true))),button('QR-код',async()=>{
  const result=await act(()=>request('qr','POST',{value:output.value}));if(result&&panel.isConnected){qr.src=result.image;qr.hidden=false}
  }));
- panel.append(create('p','Ссылка — секрет доступа. INCY crypt1 скрывает URL, но не обеспечивает самостоятельной защиты от извлечения.','muted'),output,controls,qr,button('Закрыть',()=>panel.remove()));view.append(panel);panel.scrollIntoView({block:'start'});
+ panel.append(create('p','Ссылка — секрет доступа. INCY crypt1 скрывает URL, но не обеспечивает самостоятельной защиты от извлечения.','muted'),formatBox,output,controls,qr,button('Закрыть',()=>panel.remove()));view.append(panel);panel.scrollIntoView({block:'start'});
  }
  draw();
  }catch(e){if(view.isConnected)view.replaceChildren(create('p',e.message,'notice'))}
@@ -242,7 +270,7 @@ async function inbounds(){
  const box=create('section',undefined,'box'), list=create('div'), form=create('section',undefined,'box');
  const summary=create('span','','muted');
  const top=create('div',undefined,'toolbar');
- top.append(button('+ Добавить inbound',()=>edit(-1),'primary'),summary);
+ top.append(button('+ Добавить inbound',()=>edit(-1),'primary'),button('+ Inbound JSON',()=>editJson(-1)),button('Полный config.json',()=>selectPage('xray')),summary);
  box.append(top);
  if(missingOutbound)box.append(create('p','В конфигурации отсутствовал исходящий маршрут. В черновик добавлен direct (freedom). Нажмите «Применить», чтобы сохранить его.','notice'));
  box.append(list);
@@ -269,11 +297,49 @@ async function inbounds(){
  config.inbounds.forEach((v,i)=>{
  const row=create('tr'), st=v.streamSettings||{}, clients=v.settings?.clients||v.settings?.accounts||[];
  for(const value of [v.tag||'—',v.protocol,v.port,st.network||'tcp',st.security||'none',clients.length])row.append(create('td',String(value??'—')));
- const actions=create('td');actions.append(button('Правка',()=>edit(i)),button('Ссылки',()=>exportInbound(v)),button('Копия',()=>{if(editing)return;const copy=clone(v);copy.tag=(v.tag||'inbound')+'-copy';config.inbounds.push(copy);dirty=true;draw();edit(config.inbounds.length-1)}),button('×',()=>{if(editing)return;if(confirm('Удалить inbound '+(v.tag||i+1)+'?')){config.inbounds.splice(i,1);dirty=true;draw()}},'danger'));row.append(actions);body.append(row);
+ const actions=create('td');actions.append(button('Правка',()=>edit(i)),button('JSON',()=>editJson(i)),button('Ссылки',()=>exportInbound(v)),button('Копия',()=>{if(editing)return;const copy=clone(v);copy.tag=(v.tag||'inbound')+'-copy';config.inbounds.push(copy);dirty=true;draw();edit(config.inbounds.length-1)}),button('×',()=>{if(editing)return;if(confirm('Удалить inbound '+(v.tag||i+1)+'?')){config.inbounds.splice(i,1);dirty=true;draw()}},'danger'));row.append(actions);body.append(row);
  if(clients.length){const detail=create('tr'),cell=create('td');cell.colSpan=7;const exp=create('details');exp.append(create('summary','Клиенты: '+clients.length));for(const c of clients){const line=create('div',undefined,'client-line');line.append(create('span',c.email||c.user||c.id||'Без имени'));if(v.settings?.clients)line.append(button('Ссылка',()=>exportInbound({...v,settings:{...v.settings,clients:[c]}})));exp.append(line)}cell.append(exp);detail.append(cell);body.append(detail)}
  });
  table.append(body);list.append(table);
  if(!config.inbounds.length)list.append(create('p','Нет входящих подключений.','muted'));
+ }
+ function editJson(i){
+ if(busy)return;
+ if(editing&&!confirm('Закрыть текущую форму без сохранения?'))return;
+ const initial=i<0?{tag:'inbound-'+(config.inbounds.length+1),listen:'0.0.0.0',port:8443,protocol:'vless',settings:{decryption:'none',clients:[{id:crypto.randomUUID()}]},streamSettings:{network:'tcp',security:'none'}}:clone(config.inbounds[i]);
+ editing=true;form.hidden=false;
+ const editor=create('textarea',undefined,'editor inbound-json-editor');
+ editor.value=JSON.stringify(initial,null,2);editor.spellcheck=false;
+ editor.setAttribute('aria-label','JSON inbound');editor.setAttribute('autocapitalize','off');editor.setAttribute('autocomplete','off');
+ const output=create('pre','Проверка ещё не выполнялась.','log');
+ form.replaceChildren(create('h2',i<0?'Новый inbound — JSON':'JSON · '+(initial.tag||'inbound '+(i+1))),
+ create('p','Редактируется только один inbound. Outbounds, routing и остальные подключения сохраняются. Изменение тега может отвязать его от существующих подписок или правил маршрутизации. JSON может содержать секретные серверные ключи.','muted'),editor);
+ function parsed(){
+ const item=JSON.parse(editor.value);
+ if(!item||typeof item!=='object'||Array.isArray(item))throw Error('Нужен один JSON-объект inbound, а не весь config.json или массив.');
+ if(typeof item.protocol!=='string'||!item.protocol.trim())throw Error('Укажите protocol.');
+ if(item.tag!==undefined&&(typeof item.tag!=='string'||!item.tag.trim()))throw Error('Тег должен быть непустой строкой.');
+ if(item.tag&&config.inbounds.some((v,j)=>j!==i&&v.tag===item.tag))throw Error('Тег уже используется другим inbound.');
+ if('inbounds' in item||'outbounds' in item||'routing' in item)throw Error('Вставьте один inbound, а не полный конфиг.');
+ return item
+ }
+ function candidate(){
+ const draft=clone(config),item=parsed();
+ if(i<0)draft.inbounds.push(item);else draft.inbounds[i]=item;
+ return draft
+ }
+ const footer=create('div',undefined,'toolbar');
+ footer.append(button('Форматировать',()=>{try{editor.value=JSON.stringify(parsed(),null,2)}catch(e){output.textContent=e.message;flash(e.message,true)}}),
+ button('Проверить JSON ядром',async()=>{
+ try{const content=JSON.stringify(candidate(),null,2);const result=await act(()=>request('xray/validate','POST',{content,revision}));if(result&&editor.isConnected)output.textContent=result.message||'Конфигурация корректна.'}
+ catch(e){output.textContent=e.message;flash(e.message,true)}
+ }),
+ button('Сохранить JSON в черновик',()=>{
+ if(busy)return;
+ try{const item=parsed();if(i<0)config.inbounds.push(item);else config.inbounds[i]=item;dirty=true;editing=false;form.hidden=true;draw();flash('JSON inbound сохранён в черновик. Нажмите «Применить».')}
+ catch(e){output.textContent=e.message;flash(e.message,true)}
+ },'primary'),button('Отмена',()=>{editing=false;form.hidden=true}));
+ form.append(footer,output);form.scrollIntoView({block:'start'});
  }
  function edit(i){
  if(editing&&!confirm('Закрыть текущую форму без сохранения?'))return;

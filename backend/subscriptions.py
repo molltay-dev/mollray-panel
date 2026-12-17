@@ -20,7 +20,6 @@ STATE = Path('/var/lib/mollray-subscriptions/feeds.json')
 ENV = Path('/etc/mollray/panel.env')
 WEB = Path('/var/www/mollray')
 MAX_RECORDS = 100
-MAX_INBOUNDS = 30
 NETWORK_ALIASES = {'raw':'tcp','mkcp':'kcp','websocket':'ws','splithttp':'xhttp'}
 NETWORKS = {'tcp','ws','grpc','xhttp','httpupgrade','kcp'}
 PROTOCOLS = {'vless','vmess','trojan'}
@@ -98,44 +97,65 @@ def client_key(inbound):
     settings=inbound.get('settings') or {}
     return 'users' if 'users' in settings and 'clients' not in settings else 'clients'
 
-def eligible(inbound):
+def eligibility_reason(inbound):
     if not isinstance(inbound,dict):
-        return False
+        return 'Некорректный inbound'
     proto=inbound.get('protocol')
     stream=inbound.get('streamSettings') or {}
     sec=stream.get('security') or 'none'
     settings=inbound.get('settings') or {}
     port=inbound.get('port')
-    if not inbound.get('tag') or proto not in PROTOCOLS or network(inbound) not in NETWORKS or type(port) is not int or not 1<=port<=65535:
-        return False
-    if inbound.get('listen') in ('127.0.0.1','::1','localhost') or sec not in ('none','tls','reality'):
-        return False
+    if not inbound.get('tag'):
+        return 'Нет уникального тега'
+    if proto not in PROTOCOLS:
+        return 'Протокол пока не поддерживается подписками'
+    if network(inbound) not in NETWORKS:
+        return 'Транспорт не поддерживается экспортом'
+    if type(port) is not int or not 1<=port<=65535:
+        return 'Нужен один числовой порт'
+    if inbound.get('listen') in ('127.0.0.1','::1','localhost'):
+        return 'Только локальный адрес'
+    if sec not in ('none','tls','reality'):
+        return 'Неподдерживаемый режим защиты'
     if proto in ('vless','trojan') and sec=='none':
-        # Xray 26.11.9 rejects plaintext VLESS/Trojan outbounds to public domains.
-        return False
-    if proto=='vmess' and sec=='reality':
-        return False
+        return 'Xray 26.11.9 требует защиту для публичного VLESS/Trojan'
+    if sec=='reality' and (proto=='vmess' or network(inbound) not in ('tcp','grpc','xhttp')):
+        return 'Несовместимый REALITY'
     if proto=='vless':
         if settings.get('decryption','none') not in ('none',''):
-            return False
+            return 'Расширенное VLESS encryption не поддерживается экспортом'
         if settings.get('flow') not in (None,'','xtls-rprx-vision'):
-            return False
+            return 'Неподдерживаемый Flow'
         if settings.get('flow') and not (network(inbound)=='tcp' and sec in ('tls','reality')):
-            return False
+            return 'Несовместимый Vision Flow'
     if stream.get('finalmask'):
-        # The generic URI format cannot represent arbitrary custom masks.
-        return False
-    return isinstance(settings.get(client_key(inbound),[]),list)
+        return 'Нестандартный finalmask не поддерживается экспортом'
+    if not isinstance(settings.get(client_key(inbound),[]),list):
+        return 'Некорректный список клиентов'
+    return None
 
-def inventory(config):
-    inbounds=config.get('inbounds') or []
+def eligible(inbound):
+    return eligibility_reason(inbound) is None
+
+def inventory_all(config):
+    inbounds=[i for i in config.get('inbounds') or [] if isinstance(i,dict)]
     counts={}
     for i in inbounds:
         tag=i.get('tag')
         counts[tag]=counts.get(tag,0)+1
-    return [dict(tag=i['tag'],protocol=i['protocol'],port=i['port'],network=network(i),
-                 security=(i.get('streamSettings') or {}).get('security','none'))
-            for i in inbounds if eligible(i) and counts[i.get('tag')]==1]
+    result=[]
+    for i in inbounds:
+        reason=eligibility_reason(i)
+        if i.get('tag') and counts[i.get('tag')]>1:
+            reason='Повторяющийся тег'
+        result.append(dict(tag=i.get('tag') or '',protocol=i.get('protocol','?'),port=i.get('port','?'),
+                           network=network(i),security=(i.get('streamSettings') or {}).get('security') or 'none',
+                           eligible=reason is None,reason=reason))
+    return result
+
+def inventory(config):
+    return [dict(tag=i['tag'],protocol=i['protocol'],port=i['port'],network=i['network'],security=i['security'])
+            for i in inventory_all(config) if i['eligible']]
 
 def credential(record,proto):
     return record['password'] if proto=='trojan' else record['uuid']
@@ -192,8 +212,8 @@ def mutate(config,records,request,domain,panel_path):
     if not isinstance(name,str) or not name.strip() or len(name)>80 or any(ord(c)<32 for c in name):
         raise SubscriptionError('Имя подписки: 1–80 символов.')
     tags=request.get('tags')
-    if not isinstance(tags,list) or not 1<=len(tags)<=MAX_INBOUNDS or not all(isinstance(t,str) and 1<=len(t)<=120 for t in tags) or len(set(tags))!=len(tags):
-        raise SubscriptionError('Выберите от 1 до 30 уникальных inbound.')
+    if not isinstance(tags,list) or not tags or not all(isinstance(t,str) and 1<=len(t)<=120 for t in tags) or len(set(tags))!=len(tags):
+        raise SubscriptionError('Выберите хотя бы один inbound с уникальным тегом.')
     path=request.get('path') or (old['path'] if old else new_path())
     validate_path(path,panel_path)
     if any(r['path']==path and r is not old for r in records):
@@ -221,7 +241,7 @@ def build_link(inbound,client,domain,key_lookup):
         query.update(serviceName=grpc.get('serviceName',''),mode='multi' if grpc.get('multiMode') else 'gun')
         if grpc.get('authority'): query['authority']=grpc['authority']
     elif net in ('xhttp','httpupgrade'):
-        opts=stream.get(net+'Settings') or (stream.get('splithttpSettings') if net=='xhttp' else {}) or {}
+        opts=stream.get(net+'Settings') or (stream.get('splitHttpSettings') or stream.get('splithttpSettings') if net=='xhttp' else {}) or {}
         query['path']=opts.get('path','/')
         if opts.get('host'): query['host']=opts['host']
         if net=='xhttp': query['mode']=opts.get('mode','auto')
@@ -245,7 +265,10 @@ def build_link(inbound,client,domain,key_lookup):
              'scy':'auto','net':net,'type':'none','host':query.get('host',''),
              'path':query.get('path',query.get('serviceName','')),'tls':'tls' if sec=='tls' else '',
              'sni':query.get('sni',''),'alpn':query.get('alpn',''),'fp':query.get('fp','')}
-        if net=='grpc':obj['type']=query['mode']
+        if net=='grpc':
+            obj['type']=query['mode']
+            if query.get('authority'): obj['authority']=query['authority']
+        if net=='xhttp': obj['mode']=query.get('mode','auto')
         return 'vmess://'+base64.b64encode(json.dumps(obj,ensure_ascii=False,separators=(',',':')).encode()).decode()
     if proto=='vless':
         query['encryption']='none'
@@ -282,5 +305,70 @@ def project(config,records,domain,key_lookup):
 
 def admin_list(config,records,domain):
     keys=('id','uuid','name','path','tags','enabled','count','missing')
-    return {'ok':True,'domain':domain,'inbounds':inventory(config),
+    return {'ok':True,'domain':domain,'inbounds':inventory_all(config),
             'subscriptions':[dict({k:r.get(k) for k in keys},url='https://'+domain+r['path']) for r in records]}
+
+
+def client_config_from_link(link):
+    """Build a client-only Xray config from our sanitized subscription URI.
+    Deliberately never copy server inbound settings, private keys or other users.
+    """
+    parsed=urllib.parse.urlsplit(link)
+    q={key:values[0] for key,values in urllib.parse.parse_qs(parsed.query,keep_blank_values=True).items()}
+    proto=parsed.scheme
+    if proto=='vmess':
+        obj=json.loads(base64.b64decode(link[len('vmess://'):]))
+        host,port,uid=obj['add'],int(obj['port']),obj['id']
+        label=obj.get('ps','VMess')
+        net=obj.get('net','tcp')
+        q={'type':net,'security':obj.get('tls') or 'none','sni':obj.get('sni',''),
+           'alpn':obj.get('alpn',''),'fp':obj.get('fp',''),'host':obj.get('host',''),
+           'path':obj.get('path',''),'serviceName':obj.get('path',''),
+           'mode':obj.get('mode','auto') if net=='xhttp' else obj.get('type','gun'),
+           'authority':obj.get('authority','')}
+        settings={'vnext':[{'address':host,'port':port,'users':[{'id':uid,'alterId':0,'security':'auto'}]}]}
+    elif proto in ('vless','trojan'):
+        host,port=parsed.hostname,parsed.port
+        uid=urllib.parse.unquote(parsed.username or '')
+        label=urllib.parse.unquote(parsed.fragment) or proto
+        if proto=='vless':
+            user={'id':uid,'encryption':q.get('encryption','none')}
+            if q.get('flow'): user['flow']=q['flow']
+            settings={'vnext':[{'address':host,'port':port,'users':[user]}]}
+        else:
+            settings={'servers':[{'address':host,'port':port,'password':uid}]}
+    else:
+        raise SubscriptionError('Неподдерживаемая ссылка в JSON-подписке.')
+    net=q.get('type','tcp')
+    sec=q.get('security','none')
+    if net not in NETWORKS or sec not in ('none','tls','reality') or not host or not port:
+        raise SubscriptionError('Некорректные параметры JSON-подписки.')
+    stream={'network':net,'security':sec}
+    if net=='ws':
+        stream['wsSettings']={'path':q.get('path') or '/'}
+        if q.get('host'):stream['wsSettings']['headers']={'Host':q['host']}
+    elif net=='grpc':
+        stream['grpcSettings']={'serviceName':q.get('serviceName',''),'multiMode':q.get('mode')=='multi'}
+        if q.get('authority'):stream['grpcSettings']['authority']=q['authority']
+    elif net in ('xhttp','httpupgrade'):
+        opts={'path':q.get('path') or '/'}
+        if q.get('host'):opts['host']=q['host']
+        if net=='xhttp':opts['mode']=q.get('mode') or 'auto'
+        stream[net+'Settings']=opts
+    if sec=='tls':
+        tls={'serverName':q.get('sni') or host}
+        if q.get('alpn'):tls['alpn']=q['alpn'].split(',')
+        if q.get('fp'):tls['fingerprint']=q['fp']
+        stream['tlsSettings']=tls
+    elif sec=='reality':
+        stream['realitySettings']={'serverName':q.get('sni',''),'password':q['pbk'],
+                                   'shortId':q.get('sid',''),'fingerprint':q.get('fp') or 'chrome'}
+    return {'remarks':label,'log':{'loglevel':'warning'},
+            'inbounds':[{'tag':'socks','listen':'127.0.0.1','port':10808,'protocol':'socks',
+                         'settings':{'auth':'noauth','udp':True}}],
+            'outbounds':[{'tag':'proxy','protocol':proto,'settings':settings,'streamSettings':stream}]}
+
+def json_feed(record):
+    links=base64.b64decode(record['feed'],validate=True).decode().splitlines()
+    return json.dumps([client_config_from_link(link) for link in links if link],
+                      ensure_ascii=False,separators=(',',':')).encode('utf-8')
