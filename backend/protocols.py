@@ -34,6 +34,7 @@ def tag_for(kind):
     return (WG_PREFIX if kind=='wireguard' else SS_PREFIX)+secrets.token_hex(6)
 
 def kind_of(inbound):
+    if not isinstance(inbound,dict): return None
     tag=inbound.get('tag','')
     if not isinstance(tag,str): return None
     if re.fullmatch(WG_PREFIX+r'[0-9a-f]{12}',tag) and inbound.get('protocol')=='wireguard':
@@ -158,6 +159,7 @@ def change(config,request,host):
         matches=[x for x in inbounds if x.get('tag')==request.get('tag') and kind_of(x)]
         if len(matches)!=1: raise ValueError('Управляемый inbound не найден.')
         item=matches[0];kind=kind_of(item)
+        if request.get('kind') and request['kind']!=kind: raise ValueError('Неверный тип экземпляра.')
         peers=require_shape(item,kind)
         if action=='add_peer':
             export=add_peer(item,kind,request,host)
