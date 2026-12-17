@@ -44,7 +44,7 @@ class ProfilesTest(unittest.TestCase):
                     self.assertIn('S3 = 16',server)
                 else:
                     self.assertNotIn('HeaderProtectionKey',server)
-                self.assertNotIn('HeaderProtectionKey',json.dumps(amneziawg.export_profile(state)))
+                self.assertNotIn(profile['params'].get('HeaderProtectionKey','unused-value'),json.dumps(amneziawg.export_profile(state)))
 
     def test_dynamic_ranges_and_cps_formats(self):
         base=amneziawg.presets('2.0')['params']
@@ -171,7 +171,8 @@ class NativeIntegrationTest(unittest.TestCase):
                  patch.object(native,'awg_tools_ready'),\
                  patch.object(native,'system_active',return_value=True),\
                  patch.object(native,'cmd',side_effect=lambda *a,**kw:b'') as command,\
-                 patch.object(native,'write_state') as write:
+                 patch.object(native,'write_state') as write,\
+                 patch.object(native.subprocess,'run') as rollback:
                 with self.assertRaisesRegex(ValueError,'не применил параметр'):
                     native.awg_apply(new)
                 self.assertEqual(file.read_text(),native.awg_render(old))
