@@ -6,6 +6,7 @@ The existing native Telemt service and Xray routing are not modified here.
 """
 import base64
 import hashlib
+import fcntl
 import ipaddress
 import json
 import os
@@ -46,7 +47,7 @@ class ProvisionError(ValueError):
 
 def command(*args,timeout=30):
     result=subprocess.run(args,check=False,timeout=timeout,stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+                          stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,env={**os.environ,'DEBIAN_FRONTEND':'noninteractive'})
     if result.returncode:
         # Keep upstream output in the root journal, not the public/admin API.
         print(result.stdout[-6000:],flush=True)
@@ -245,6 +246,10 @@ def install_web():
         raise ProvisionError('WEB путь пересекается с подпиской.')
     old_nginx=deploy.NGINX.read_text()
     new_nginx=web_route(old_nginx,path,port)
+    config=make_web_config(domain,address,port,path,secret).encode()
+    if WEB_CONFIG.exists() and WEB_CONFIG.read_bytes()==config and WEB_BINARY.exists() and old_nginx==new_nginx and active('mollray-web'):
+        wait_web(port,domain,path)
+        return 'WEB уже настроен и отвечает; настройки и ключ сохранены.'
     # Separate instance avoids altering native Telemt users, ports and service.
     with tempfile.TemporaryDirectory() as tmp:
         if not WEB_BINARY.exists(): fetch_web_binary(Path(tmp))
@@ -252,7 +257,7 @@ def install_web():
     old_unit=WEB_UNIT.read_bytes() if WEB_UNIT.exists() else None
     was_active=active('mollray-web')
     try:
-        atomic(WEB_CONFIG,make_web_config(domain,address,port,path,secret).encode(),0o640)
+        atomic(WEB_CONFIG,config,0o640)
         # DynamicUser has no access to the root registry; use a separate credential copy.
         unit="""[Unit]
 Description=MollRay Telegram WEB Proxy
@@ -298,6 +303,13 @@ WantedBy=multi-user.target
 
 def install_psiphon():
     if PSIPHON_ENV.exists():
+        fields=dict(line.split('=',1) for line in PSIPHON_ENV.read_text().splitlines() if re.fullmatch(r'(BIND|SOCKS_PORT)=[A-Za-z0-9.:_-]+',line))
+        try:
+            address=ipaddress.ip_address(fields.get('BIND',''))
+            private=address.is_loopback or (address.version==4 and any(address in ipaddress.ip_network(n) for n in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16'))) or (address.version==6 and address in ipaddress.ip_network('fc00::/7'))
+            if not private or not 1<=int(fields.get('SOCKS_PORT','0'))<=65535: raise ValueError()
+        except ValueError as error:
+            raise ProvisionError('Существующий Psiphon не имеет безопасного приватного SOCKS-адреса.') from error
         command('systemctl','enable','--now','vps-psiphon',timeout=60)
         return 'Существующий Psiphon запущен; настройки сохранены.'
     if not Path('/dev/net/tun').exists(): raise ProvisionError('На VPS нет /dev/net/tun.')
@@ -326,12 +338,17 @@ def managed_web_status():
             'vhosts':[{'host':domain,'path':path,'links':[{'user':'mollray','url':'tg://webproxy?'+urllib.parse.urlencode({'server':domain+'/'+path,'secret':token})}]}]}
 
 def main():
+    with open('/run/lock/mollray-update.lock','a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        install_components()
+
+def install_components():
     ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
     os.chmod(ROOT,0o700)
     for name,fn in [('web',install_web),('psiphon',install_psiphon)]:
         set_status(name,'running','Установка и проверка компонента.')
         try: set_status(name,'success',fn())
-        except (OSError,ValueError,KeyError,subprocess.SubprocessError) as error:
+        except (OSError,ValueError,KeyError,TypeError,tarfile.TarError,subprocess.SubprocessError) as error:
             print(name+': '+str(error),flush=True)
             set_status(name,'failed',str(error)[:240])
 
