@@ -6,8 +6,9 @@ const $=id=>document.getElementById(id);
 const create=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n};
 const button=(label,handler,cls)=>{const n=create('button',label,cls);n.addEventListener('click',handler);return n};
 let page='overview',csrf='',busy=false;
-function flash(message,error=false){const box=$('alert');box.textContent=message;box.className=error?'alert error':'alert';box.hidden=false}
-function clearFlash(){$('alert').hidden=true}
+let flashTimer;
+function flash(message,error=false){clearTimeout(flashTimer);const box=$('alert');box.textContent=message;box.className=error?'alert error':'alert';box.hidden=false;if(!error)flashTimer=setTimeout(()=>{box.hidden=true},4500)}
+function clearFlash(){clearTimeout(flashTimer);$('alert').hidden=true}
 async function request(route,method='GET',payload){const headers={'Accept':'application/json'};if(method!=='GET'){headers['Content-Type']='application/json';headers['X-MollRay-CSRF']=csrf}const response=await fetch('api/'+route,{method,headers,body:payload===undefined?undefined:JSON.stringify(payload),cache:'no-store',credentials:'same-origin'});let data;try{data=await response.json()}catch{throw new Error('Сервер вернул некорректный ответ.')}if(!response.ok||!data.ok){if(response.status===401){location.reload();throw new Error('Сессия завершена.')}throw new Error(data.error||data.message||'Ошибка сервера.')}return data}
 async function act(fn,success){if(busy)return;busy=true;clearFlash();try{const result=await fn();flash(result.message||success||'Готово');return result}catch(error){flash(error.message,true)}finally{busy=false}}
 function loading(){return create('p','Загрузка данных с VPS…','muted')}
@@ -244,7 +245,7 @@ async function subscriptionPage(){
  }),button('Копировать',()=>navigator.clipboard.writeText(output.value).catch(e=>flash(e.message,true))),button('QR-код',async()=>{
  const result=await act(()=>request('qr','POST',{value:output.value}));if(result&&panel.isConnected){qr.src=result.image;qr.hidden=false}
  }));
- panel.append(create('p','Ссылка — секрет доступа. INCY crypt1 скрывает URL, но не обеспечивает самостоятельной защиты от извлечения.','muted'),formatBox,output,controls,qr,button('Закрыть',()=>panel.remove()));view.append(panel);panel.scrollIntoView({block:'start'});
+ panel.append(create('p','Ссылка — секрет доступа. Кнопка Happ crypt5 отправляет URL внешнему сервису Happ. INCY crypt1 скрывает URL, но не обеспечивает самостоятельной защиты от извлечения.','muted'),formatBox,output,controls,qr,button('Закрыть',()=>panel.remove()));view.append(panel);panel.scrollIntoView({block:'start'});
  }
  draw();
  }catch(e){if(view.isConnected)view.replaceChildren(create('p',e.message,'notice'))}
@@ -265,7 +266,7 @@ async function updatePage(){
  install.disabled=!result.installable;
  });
  controls.append(check,install);
- box.append(create('h2','Обновление MollRay'),create('p','Только основная ветка официального репозитория, точный SHA и успешная CI. Обновление запускается отдельной службой, проверяет исходники и создаёт резервную копию. Xray Core и Telemt этой кнопкой не обновляются.','muted'),status,available,controls);
+ box.append(create('h2','Обновление MollRay'),create('p','Только основная ветка официального репозитория, точный SHA и успешная CI. Нажатие «Установить обновление» разрешает запуск доверенного кода с root-правами. Обновление запускается отдельной службой, проверяет исходники и создаёт резервную копию. Xray Core и Telemt этой кнопкой не обновляются.','muted'),status,available,controls);
  view.replaceChildren(box);
  async function poll(){
  if(!view.isConnected)return;
@@ -287,9 +288,9 @@ async function inbounds(){
  if(config.inbounds===undefined)config.inbounds=[];
  if(!Array.isArray(config.inbounds))throw Error('inbounds должен быть массивом');
  const clone=x=>JSON.parse(JSON.stringify(x));
- let editing=false;
+ let editing=false,saving=false,stale=false;
  const missingOutbound=config.outbounds===undefined||(Array.isArray(config.outbounds)&&!config.outbounds.length);
- leaveGuard=()=>{if(editing||busy){flash('Сохраните изменения или нажмите «Отмена».',true);return false}return true};
+ leaveGuard=()=>{if(editing||busy||saving){flash('Сохраните изменения или нажмите «Отмена».',true);return false}return true};
  const box=create('section',undefined,'box'),list=create('div'),form=create('section',undefined,'box inbound-form');
  const summary=create('p','','muted');
  const top=create('div',undefined,'toolbar inbound-toolbar');
@@ -305,25 +306,31 @@ async function inbounds(){
  }
  function payload(next=config){return {content:JSON.stringify(next,null,2),revision}}
  const check=button('Проверить конфигурацию',()=>act(()=>request('xray/validate','POST',payload(candidateConfig()))));
- box.append(check);
+ box.append(check,button('Диагностика портов',async()=>{
+ const result=await act(()=>request('xray/health'));if(!result||!view.isConnected)return;
+ const panel=create('section',undefined,'box');panel.append(create('h2','Диагностика Xray'),create('p','Служба: '+result.state+' · Проверка слушающих сокетов, не проверка клиентского туннеля.','muted'));
+ for(const row of result.inbounds||[])panel.append(create('p',row.tag+' · '+row.protocol+' · '+row.port+' · '+row.result));
+ panel.append(button('Закрыть',()=>panel.remove()));view.append(panel);panel.scrollIntoView({block:'start'});
+ }));
  function openEditor(){
- if(busy||editing)return false;
+ if(busy||editing||saving||stale)return false;
  editing=true;box.hidden=true;form.hidden=false;clearFlash();return true
  }
  function finish(){
- if(busy)return;
+ if(busy||saving)return;
  editing=false;form.hidden=true;box.hidden=false;box.scrollIntoView({block:'start'})
  }
  async function save(next){
- if(busy)return false;
+ if(busy||saving||stale)return false;
+ saving=true;
  const result=await act(()=>request('xray/apply','POST',payload(next)));
- if(!result)return false;
+ if(!result){saving=false;return false}
  // The agent may normalize the config and add policy/managed stats fields.
  // Reload the authoritative snapshot before allowing another edit.
  config=next;revision=result.revision;
- try{const actual=await request('xray');if(actual.revision===revision||!revision){config=JSON.parse(actual.content);revision=actual.revision}}
- catch(e){flash('Изменения сохранены, но перечитать конфигурацию не удалось. Обновите страницу.',true)}
- finish();draw();return true
+ try{const actual=await request('xray');config=JSON.parse(actual.content);revision=actual.revision;if(!Array.isArray(config.inbounds))config.inbounds=[]}
+ catch(e){stale=true;flash('Изменения сохранены, но перечитать конфигурацию не удалось. Обновите страницу.',true)}
+ saving=false;finish();draw();return true
  }
  function draw(){
  summary.textContent=config.inbounds.length+' подключений · Конфигурация VPS';
@@ -342,9 +349,9 @@ async function inbounds(){
  }
  const actions=create('td',undefined,'connection-actions');
  actions.append(button('Правка',()=>edit(i)),button('JSON',()=>editJson(i)),button('Ссылки',()=>showLinks(v)),button('Копия',()=>{
- if(busy||editing)return;const copy=clone(v);let n=1;while(config.inbounds.some(x=>x.tag===(v.tag||'inbound')+'-copy-'+n))n++;
- copy.tag=(v.tag||'inbound')+'-copy-'+n;edit(-1,copy)
- }),button('Удалить',async()=>{if(busy||editing)return;const next=candidateConfig();next.inbounds.splice(i,1);await save(next)},'danger'));
+ if(busy||editing||saving||stale)return;const copy=clone(v);let n=1;while(config.inbounds.some(x=>x.tag===(v.tag||'inbound')+'-copy-'+n))n++;
+ copy.tag=(v.tag||'inbound')+'-copy-'+n;for(const key of ['clients','users','accounts'])if(Array.isArray(copy.settings?.[key]))copy.settings[key]=[];edit(-1,copy)
+ }),button('Удалить',async()=>{if(busy||editing||saving||stale)return;const next=candidateConfig();next.inbounds.splice(i,1);await save(next)},'danger'));
  row.append(actions);body.append(row);
  });
  table.append(body);list.append(table);
@@ -457,7 +464,7 @@ async function inbounds(){
  if(['vless','vmess','trojan'].includes(p)){
  const key='users' in original&&!('clients' in original)?'users':'clients';
  const records=clone(original[key]||[]);
- clientBox.append(create('p','Клиенты назначаются в разделе «Подписки». UUID и пароль создаются при создании подписки. Для публичного VLESS/Trojan выберите TLS или REALITY. Существующие клиенты сохраняются: '+records.length+'.','muted'));
+ clientBox.append(create('p','Клиенты назначаются в разделе «Подписки». Существующие клиенты: '+records.length+'.','muted'));
  readProtocol=()=>{const out={...original,[key]:clone(records)};
  if(p==='vless')out.decryption=original.decryption??'none';
  return out};
@@ -764,18 +771,18 @@ async function showLinks(v){
  const st=v.streamSettings||{}, proto=v.protocol, host=location.hostname, network=st.network||'tcp', net=({raw:'tcp',mkcp:'kcp',websocket:'ws',splithttp:'xhttp'})[network]||network, sec=st.security||'none';
  const q=new URLSearchParams({type:net,security:sec});
  if(net==='ws'){q.set('path',st.wsSettings?.path||'/');if(st.wsSettings?.headers?.Host)q.set('host',st.wsSettings.headers.Host)}
- if(net==='grpc'){q.set('serviceName',st.grpcSettings?.serviceName||'');q.set('mode',st.grpcSettings?.multiMode?'multi':'gun')}
- if(net==='xhttp'){const xs=st.xhttpSettings||st.splithttpSettings||{};q.set('path',xs.path||'/');if(xs.host)q.set('host',xs.host);q.set('mode',xs.mode||'auto')}
+ if(net==='grpc'){q.set('serviceName',st.grpcSettings?.serviceName||'');q.set('mode',st.grpcSettings?.multiMode?'multi':'gun');if(st.grpcSettings?.authority)q.set('authority',st.grpcSettings.authority)}
+ if(net==='xhttp'){const xs=st.xhttpSettings||st.splitHttpSettings||st.splithttpSettings||{};q.set('path',xs.path||'/');if(xs.host)q.set('host',xs.host);q.set('mode',xs.mode||'auto')}
  if(net==='httpupgrade'){q.set('path',st.httpupgradeSettings?.path||'/');if(st.httpupgradeSettings?.host)q.set('host',st.httpupgradeSettings.host)}
  if(net==='kcp')q.set('headerType','none'); // Xray 26.11.9 ignores legacy KCP header and seed.
  if(sec==='tls'){q.set('sni',st.tlsSettings?.serverName||host);if(st.tlsSettings?.alpn?.length)q.set('alpn',st.tlsSettings.alpn.join(','));if(net!=='kcp')q.set('fp','chrome')}
  if(sec==='reality'){const r=st.realitySettings||{};const keys=await request('reality/public','POST',{privateKey:r.privateKey});q.set('pbk',keys.publicKey);q.set('sni',r.serverNames?.[0]||'');q.set('sid',r.shortIds?.[0]||'');q.set('fp','chrome')}
  const b64=x=>btoa(String.fromCharCode(...new TextEncoder().encode(x)));
  const links=[];
- for(const c of v.settings?.clients||[]){
+ for(const c of v.settings?.clients||v.settings?.users||[]){
  const name=encodeURIComponent(c.email||v.tag||proto);
- if(proto==='vless'||proto==='trojan'){const p=new URLSearchParams(q);if(proto==='vless'){p.set('encryption','none');if(c.flow)p.set('flow',c.flow)}links.push(proto+'://'+encodeURIComponent(proto==='vless'?c.id:c.password)+'@'+host+':'+v.port+'?'+p+'#'+name)}
- if(proto==='vmess'&&sec!=='reality')links.push('vmess://'+b64(JSON.stringify({v:'2',ps:c.email||v.tag,add:host,port:String(v.port),id:c.id,aid:'0',scy:'auto',net,type:'none',host:q.get('host')||'',path:q.get('path')||q.get('serviceName')||q.get('seed')||'',tls:sec==='tls'?'tls':'',sni:q.get('sni')||''})));
+ if(proto==='vless'||proto==='trojan'){const p=new URLSearchParams(q);if(proto==='vless'){p.set('encryption','none');if(c.flow||v.settings?.flow)p.set('flow',c.flow||v.settings.flow)}links.push(proto+'://'+encodeURIComponent(proto==='vless'?c.id:c.password)+'@'+host+':'+v.port+'?'+p+'#'+name)}
+ if(proto==='vmess'&&sec!=='reality')links.push('vmess://'+b64(JSON.stringify({v:'2',ps:c.email||v.tag,add:host,port:String(v.port),id:c.id,aid:'0',scy:'auto',net,type:net==='grpc'?q.get('mode'):'none',host:q.get('host')||'',path:q.get('path')||q.get('serviceName')||'',tls:sec==='tls'?'tls':'',sni:q.get('sni')||'',alpn:q.get('alpn')||'',fp:q.get('fp')||'',...(net==='grpc'&&q.get('authority')?{authority:q.get('authority')}:{}),...(net==='xhttp'?{mode:q.get('mode')}:{} )})));
  }
  if(proto==='shadowsocks')links.push('ss://'+b64(v.settings.method+':'+v.settings.password).replace(/=+$/,'').replace(/\+/g,'-').replace(/\//g,'_')+'@'+host+':'+v.port+'#'+encodeURIComponent(v.tag||proto));
  if(!links.length)throw Error('Для этого подключения нет поддерживаемых ссылок.');
