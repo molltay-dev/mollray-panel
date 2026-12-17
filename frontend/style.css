@@ -80,3 +80,13 @@ body.login-page{display:flex;flex-direction:column;min-height:100vh;min-height:1
  .inbound-form .field input,.inbound-form .field select{font-size:16px;min-height:42px}
  .inbound-toolbar button{min-height:40px}
 }
+
+/* Ordered routing cards use the same classic theme as connections. */
+.routing-page .routing-rule{border:1px solid var(--line);margin:10px 0;background:#fff;border-radius:3px;overflow:hidden}
+.routing-rule-heading{padding:9px 12px;background:#f2f2f2;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.routing-conditions{padding:4px 12px;overflow-wrap:anywhere}
+.routing-conditions p{font-size:13px;margin:6px 0}
+.routing-rule .toolbar{padding:8px 12px;margin:0;justify-content:flex-start;gap:6px}
+.routing-input{width:100%;min-height:96px;font-family:monospace;font-size:14px;resize:vertical;box-sizing:border-box}
+.routing-form>.toolbar{position:sticky;bottom:0;background:#fff;border-top:1px solid var(--line);padding:10px 0;margin-top:12px;z-index:2;justify-content:flex-end}
+@media(max-width:760px){.routing-rule .toolbar button{min-height:36px}.routing-input{font-size:16px}.routing-form .field select,.routing-form .field input{font-size:16px}}
