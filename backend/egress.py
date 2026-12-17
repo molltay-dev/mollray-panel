@@ -239,6 +239,7 @@ def routing_apply(config,request,psiphon=None):
             network=row.get('network','')
             inbound=selection(row.get('inboundTag',[]),allowed_in)
             if network not in ('','tcp','udp','tcp,udp'): raise ValueError('Сеть: TCP, UDP или обе.')
+            if not (domains or ips or ports or network or inbound): raise ValueError('Нужно хотя бы одно условие; маршрут по умолчанию не меняется.')
             if target==PSIPHON_TAG:
                 if network not in ('','tcp'): raise ValueError('Psiphon поддерживает только TCP; задайте отдельное правило UDP.')
                 network='tcp'
