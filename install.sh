@@ -162,7 +162,7 @@ chmod 0600 "$PANEL_PASS"
 COMMIT=$(curl -fsSL --retry 3 https://api.github.com/repos/molltay-dev/mollray-panel/commits/main | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])')
 [[ $COMMIT =~ ^[0-9a-f]{40}$ ]] || fail 'GitHub не вернул корректный SHA.'
 SOURCE="https://raw.githubusercontent.com/molltay-dev/mollray-panel/$COMMIT"
-for f in server.py agent.py subscriptions.py metrics.py updater.py deploy.py; do
+for f in server.py agent.py subscriptions.py metrics.py updater.py deploy.py provision.py egress.py; do
   curl -fsSL --retry 3 "$SOURCE/backend/$f" -o "$APP_DIR/$f"
   chmod 0755 "$APP_DIR/$f"
 done
@@ -296,8 +296,11 @@ cat >/etc/letsencrypt/renewal-hooks/deploy/mollray-nginx <<'HOOK'
 HOOK
 chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/mollray-nginx
 
+log 'Запуск отдельной задачи установки WEB Proxy и Psiphon.'
+python3 "$APP_DIR/provision.py" --start || log 'Не удалось запустить задачу; повторите в панели.'
+
 log 'Установка завершена.'
 printf '\nАдрес: https://%s:%s%s\nЛогин: %s\nПароль: %s\n' "$DOMAIN" "$PANEL_PORT" "$PANEL_PATH" "$PANEL_LOGIN" "$PANEL_PASSWORD"
 printf '\nУчётные данные сохранены на VPS: %s и %s (root-only).\n' "$PANEL_ENV" "$PANEL_PASS"
 printf 'Важно: для доступа нужен TCP %s, для сайта 80/443. На CDN нестандартный порт может не проксироваться.\n' "$PANEL_PORT"
-printf 'Xray/Telemt установлены и исходно остановлены. Управлять службами и Xray JSON можно через Developer UI.\n'
+printf 'Xray и native Telemt исходно остановлены. WEB и Psiphon устанавливаются отдельной службой; проверьте статус в панели.\n'

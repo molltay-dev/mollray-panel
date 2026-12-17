@@ -26,6 +26,8 @@ import threading
 from datetime import datetime, timezone
 import subscriptions
 import updater
+import provision
+import egress
 
 SOCKET = pathlib.Path('/run/mollray/agent.sock')
 XRAY_CONFIG = pathlib.Path('/usr/local/etc/xray/config.json')
@@ -699,7 +701,23 @@ def integration_status():
             entry['outbound']={'tag':'psiphon','protocol':'socks','settings':{'servers':[{'address':str(addr),'port':port}]}}
         except ValueError:
             entry['error']='SOCKS-адрес отсутствует или не является приватным.'
+    managed=provision.managed_web_status()
+    if managed:
+        result['telemtWeb']=managed
+    result['provision']=provision.job_status()
     return result
+
+def egress_action(request):
+    with LOCK:
+        raw=XRAY_CONFIG.read_bytes()
+        config=json.loads(raw)
+        integration=integration_status()
+        if request['action']=='egress_read':
+            return {'ok':True,**egress.read(config),'revision':hashlib.sha256(raw).hexdigest(),'psiphon':integration['psiphon'],'provision':integration['provision']}
+        if request.get('revision')!=hashlib.sha256(raw).hexdigest():
+            raise ActionError('Конфигурация изменилась. Обновите страницу.')
+        new=egress.apply(config,request,integration['psiphon'])
+        return apply_xray(json.dumps(new,ensure_ascii=False,indent=2),request['revision'])
 
 def dispatch(request):
     if not isinstance(request, dict):
@@ -707,6 +725,8 @@ def dispatch(request):
     action = request.get('action')
     if action == 'status': return status()
     if action == 'integrations': return integration_status()
+    if action == 'integrations_start': return provision.start()
+    if action in ('egress_read','egress_apply'): return egress_action(request)
     if action in ('subscriptions_list','subscription_save'): return subscription_action(request)
     if action == 'subscription_access': return subscription_access(request)
     if action == 'update_check': return updater.check()

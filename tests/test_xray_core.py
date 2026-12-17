@@ -191,3 +191,18 @@ class XrayCoreMatrixTests(unittest.TestCase):
                     except subprocess.TimeoutExpired:p.kill();p.wait()
                 httpd.shutdown()
                 worker.join(timeout=2)
+
+
+    def test_scoped_dns_and_psiphon_config_accepted_by_core(self):
+        import egress
+        cfg={'inbounds':[{'tag':'a','listen':'127.0.0.1','port':28443,'protocol':'socks'},
+                         {'tag':'b','listen':'127.0.0.1','port':28444,'protocol':'socks'}],
+             'outbounds':[{'tag':'direct','protocol':'freedom'}]}
+        proxy={'configured':True,'state':'active','outbound':{'tag':'psiphon','protocol':'socks',
+                 'settings':{'servers':[{'address':'127.0.0.1','port':1080}]}}}
+        for servers in [['1.1.1.1'],['https://dns.google/dns-query'],['quic+local://dns.adguard-dns.com']]:
+            with self.subTest(servers=servers):
+                new=egress.apply(cfg,{'servers':servers,'replaceDns':True,'dnsTags':['a'],'psiphonTags':['b']},proxy)
+                path=self.root/'egress.json';path.write_text(json.dumps(new))
+                result=subprocess.run([XRAY,'run','-test','-config',str(path)],capture_output=True,text=True,timeout=15)
+                self.assertEqual(result.returncode,0,result.stdout+result.stderr)

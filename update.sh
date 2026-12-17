@@ -40,7 +40,7 @@ restore() {
     trap - EXIT
     if (( rollback )); then
         echo 'Ошибка проверки новой версии. Восстанавливаем предыдущие файлы и Nginx.' >&2
-        for f in subscriptions.py metrics.py updater.py deploy.py COMMIT; do
+        for f in subscriptions.py metrics.py updater.py deploy.py provision.py egress.py COMMIT; do
             [[ -e "$BACKUP/app/$f" ]] || rm -f "/opt/mollray/$f"
         done
         [[ -d "$BACKUP/app/incy_link_encoder" ]] || rm -rf /opt/mollray/incy_link_encoder
@@ -54,7 +54,7 @@ restore() {
 trap restore EXIT
 rollback=1
 
-install -m 0755 backend/agent.py backend/server.py backend/subscriptions.py backend/metrics.py backend/updater.py backend/deploy.py /opt/mollray/
+install -m 0755 backend/agent.py backend/server.py backend/subscriptions.py backend/metrics.py backend/updater.py backend/deploy.py backend/provision.py backend/egress.py /opt/mollray/
 install -d -m 0755 /opt/mollray/incy_link_encoder
 install -m 0644 backend/incy_link_encoder/__init__.py backend/incy_link_encoder/_keymat.py backend/incy_link_encoder/LICENSE /opt/mollray/incy_link_encoder/
 install -m 0644 frontend/index.html frontend/style.css frontend/app.js /opt/mollray/frontend/
@@ -100,4 +100,5 @@ printf '%s\n' "$COMMIT" > /opt/mollray/.COMMIT.new
 chmod 0644 /opt/mollray/.COMMIT.new
 mv -f /opt/mollray/.COMMIT.new /opt/mollray/COMMIT
 rollback=0
+python3 /opt/mollray/provision.py --start || echo 'Не удалось запустить установку компонентов; повторите в панели.' >&2
 echo "Обновление завершено. Резервная копия: $BACKUP"

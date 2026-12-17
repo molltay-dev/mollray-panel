@@ -1,6 +1,6 @@
 'use strict';
 let leaveGuard=null;
-const routes={overview:'Обзор',inbounds:'Подключения',subscriptions:'Подписки',updates:'Обновления',telemt:'Telegram Proxy',integrations:'WEB / Psiphon',xray:'Xray JSON',services:'Службы',website:'Сайт Nginx',logs:'Журналы',about:'О проекте'};
+const routes={overview:'Обзор',inbounds:'Подключения',subscriptions:'Подписки',updates:'Обновления',telemt:'Telegram Proxy',integrations:'WEB Proxy',egress:'DNS / Psiphon',xray:'Xray JSON',services:'Службы',website:'Сайт Nginx',logs:'Журналы',about:'О проекте'};
 const names={nginx:'Nginx',xray:'Xray Core',telemt:'Telemt','mollray-panel':'MollRay UI','mollray-agent':'Локальный агент','certbot.timer':'Certbot / таймер'};
 const $=id=>document.getElementById(id);
 const create=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n};
@@ -110,7 +110,7 @@ async function services(){const view=root();try{const data=await request('status
 async function website(){const view=root();try{const data=await request('site');const box=create('section',undefined,'box');box.append(create('div','Nginx / статический сайт','tag'),create('h2','Редактор index.html'),create('p','Редактируется только /var/www/mollray/index.html. Системная конфигурация Nginx из браузера пока недоступна.','muted'));const editor=create('textarea',undefined,'editor');editor.value=data.content;editor.spellcheck=false;const controls=create('div',undefined,'toolbar');controls.append(button('Проверить Nginx',()=>act(()=>request('nginx/test','POST',{}))),button('Сохранить HTML',async()=>{if(!confirm('Перезаписать HTML сайта на VPS?'))return;await act(()=>request('site/save','POST',{content:editor.value}))},'primary'));box.append(editor,controls);view.replaceChildren(box)}catch(error){view.replaceChildren(create('div',error.message,'notice'))}}
 async function logs(){const view=root();const box=create('section',undefined,'box');const controls=create('div',undefined,'toolbar');const select=create('select');for(const s of ['nginx','xray','telemt','mollray-panel','mollray-agent']){const opt=create('option',s);opt.value=s;select.append(opt)}const output=create('pre','', 'log');const refresh=async()=>{output.textContent='Получение журнала…';try{const result=await request('logs?service='+encodeURIComponent(select.value));output.textContent=result.content||'Журнал пуст.'}catch(error){output.textContent=error.message}};controls.append(select,button('↻ Обновить журнал',refresh));select.onchange=refresh;box.append(create('h2','Журналы сервисов'),create('p','Последние 75 строк. Секреты могут встречаться в журналах сторонних сервисов — не публикуйте их.','muted'),controls,output);view.replaceChildren(box);await refresh()}
 function about(){const view=$('view');const box=create('section',undefined,'box');box.append(create('h2','Developer MVP'),create('p','Этот выпуск обеспечивает реальные статусы, управление разрешёнными службами, редактирование Xray JSON и HTML сайта, диагностику Nginx и просмотр журналов.','muted'),create('p','Developer v0.5: подписки, мастер REALITY, метрики сервера и обновления панели. WireGuard/AmneziaWG, DNS, маршрутизация, мультихопы и multi-VPS пока не реализованы.','muted'),create('p','Безопасность: веб-процесс работает без root, операции выполняет ограниченный агент через локальный Unix-сокет. Панель доступна только после входа.','muted'));view.replaceChildren(box)}
-async function render(){navigation();$('title').textContent=routes[page];const current=page;switch(current){case 'overview':return overview();case 'inbounds':return inbounds();case 'subscriptions':return subscriptionPage();case 'updates':return updatePage();case 'telemt':return telemt();case 'integrations':return integrationsPage();case 'xray':return xray();case 'services':return services();case 'website':return website();case 'logs':return logs();default:return about()}}
+async function render(){navigation();$('title').textContent=routes[page];const current=page;switch(current){case 'overview':return overview();case 'inbounds':return inbounds();case 'subscriptions':return subscriptionPage();case 'updates':return updatePage();case 'telemt':return telemt();case 'integrations':return integrationsPage();case 'egress':return egressPage();case 'xray':return xray();case 'services':return services();case 'website':return website();case 'logs':return logs();default:return about()}}
 $('refresh').onclick=()=>{if(leaveGuard&&!leaveGuard())return;leaveGuard=null;render()};(async()=>{try{const res=await request('session');csrf=res.csrf;await render()}catch(error){flash(error.message,true)}})();
 
 function field(parent,label,value='',options=null,type='text'){
@@ -631,15 +631,24 @@ async function inbounds(){
  draw();form.hidden=true;view.replaceChildren(box,form);
  }catch(e){view.replaceChildren(create('div',e.message,'notice'))}
 }
+function provisionStatus(box,data,key){
+ const job=data.provision||{}, item=job.components?.[key];
+ if(item)box.append(create('p',item.state+' — '+item.message,item.state==='failed'?'notice':'muted'));
+ if(job.active)box.append(create('p','Установка компонентов выполняется. Обновите статус.','muted'));
+ else box.append(button('Установить / восстановить компоненты',async()=>{
+ if(!confirm('Запустить установку Telegram WEB и Psiphon? При необходимости будет установлен Docker.'))return;
+ const result=await act(()=>request('integrations/start','POST',{}));if(result)render()
+ },'primary'));
+}
 async function integrationsPage(){
  const view=root();
  try{
  const data=await request('integrations');if(!view.isConnected)return;
- const web=create('section',undefined,'box'),ps=create('section',undefined,'box');
- const w=data.telemtWeb,p=data.psiphon;
- web.append(create('h2','Telegram WEB Proxy'),create('p','Интеграция с уже настроенным WEB-режимом Telemt. Управление отдельными WEB-профилями и автоматическая настройка Nginx ещё не включены.','muted'),
- create('p',w.configured?'WEB включён в TOML':'WEB не включён в конфигурации Telemt',w.configured?'pill up':'pill down'));
+ const web=create('section',undefined,'box'),w=data.telemtWeb;
+ web.append(create('h2','Telegram WEB Proxy'),create('p','Отдельный экземпляр Telemt WEB, HTTPS через существующий Nginx:443. Native MTProto остаётся без изменений.','muted'),
+ create('p',w.active?'Служба WEB работает':w.configured?'WEB настроен, состояние проверьте':'WEB не настроен',w.active?'pill up':'pill down'));
  if(w.error)web.append(create('p',w.error,'notice'));
+ provisionStatus(web,data,'web');
  for(const item of w.listeners||[])web.append(create('p','Приватный listener: '+item.ip+':'+item.port));
  for(const vhost of w.vhosts||[]){
  const row=create('div',undefined,'box');row.append(create('h3',vhost.host+(vhost.path?'/'+vhost.path:'')));
@@ -649,25 +658,44 @@ async function integrationsPage(){
  }
  web.append(row)
  }
- const webDocs=create('a','Документация WEB Telemt');webDocs.href='https://github.com/telemt/telemt/blob/main/docs/WEB/WEB_PROXY.ru.md';webDocs.target='_blank';webDocs.rel='noopener noreferrer';
- web.append(webDocs,create('p','Источник идей: MTProxyL — режимы, WEB-профили, статистика, маршруты. Конфигурация на этом сервере только читается.','muted'));
- ps.append(create('h2','Psiphon / Chara-Freedom'),create('p',p.configured?'Конфигурация обнаружена · '+(p.state||'неизвестно'):'Установка vps-psiphon не обнаружена',p.configured?'pill up':'pill down'));
+ web.append(create('p','Для автоматической настройки требуется прямой публичный IPv4 VPS в A-записи домена. Проверка службы не заменяет проверку в Telegram.','muted'));
+ view.replaceChildren(web);
+ }catch(e){if(view.isConnected)view.replaceChildren(create('p',e.message,'notice'))}
+}
+async function egressPage(){
+ const view=root();
+ try{
+ const data=await request('egress');if(!view.isConnected)return;
+ const ps=create('section',undefined,'box'),dns=create('section',undefined,'box'),routesBox=create('section',undefined,'box');
+ const p=data.psiphon||{};
+ ps.append(create('h2','Psiphon / Chara-Freedom'),create('p',p.state==='active'?'Служба Psiphon активна':p.configured?'Psiphon установлен, но не активен':'Psiphon не установлен',p.state==='active'?'pill up':'pill down'));
+ provisionStatus(ps,data,'psiphon');
  if(p.error)ps.append(create('p',p.error,'notice'));
- if(p.configured)ps.append(create('p','Версия: '+(p.version||'—')+' · регион: '+(p.region||'auto')));
- if(p.outbound){
- const input=create('textarea',undefined,'editor');input.value=JSON.stringify(p.outbound,null,2);input.readOnly=true;
- ps.append(create('p','Готовый SOCKS-outbound для установленного локального Psiphon. Добавьте его в outbounds полного config.json и явно назначьте маршрут. По умолчанию существующий трафик не перенаправляется.','muted'),input,button('Копировать outbound',()=>navigator.clipboard.writeText(input.value).catch(e=>flash(e.message,true))),button('Добавить outbound в Xray',async()=>{
- if(!confirm('Добавить SOCKS-outbound Psiphon? Xray перезапустится; существующие правила маршрутизации не изменятся.'))return;
- const result=await act(async()=>{const current=await request('xray'),cfg=JSON.parse(current.content);
- if(cfg.outbounds===undefined||Array.isArray(cfg.outbounds)&&!cfg.outbounds.length)cfg.outbounds=[{tag:'direct',protocol:'freedom',settings:{}}];
- if(!Array.isArray(cfg.outbounds)||cfg.outbounds.some(x=>x.tag===p.outbound.tag))throw Error('Тег psiphon уже существует или outbounds повреждён. Используйте полный JSON.');
- cfg.outbounds.push(p.outbound);return request('xray/apply','POST',{content:JSON.stringify(cfg,null,2),revision:current.revision})});
- if(result&&view.isConnected)flash('Outbound добавлен. Для использования назначьте маршрут в полном config.json.');
- },'primary'));
+ if(p.outbound){const server=p.outbound.settings.servers[0];ps.append(create('p','SOCKS: '+server.address+':'+server.port+' · '+(p.region||'auto')+' · '+(p.version||'—')))}
+ dns.append(create('h2','DNS Xray'),create('p','Один IP или URL DoH/DoQ/TCP на строку. Системный DNS VPS не меняется. Список DNS глобален для Xray; перехват обычных A/AAAA запросов на порт 53 включается только для отмеченных inbound. Другие типы DNS-запросов отклоняются.','muted'));
+ const input=create('textarea',undefined,'editor');input.value=(data.servers||[]).join('\n');input.placeholder='1.1.1.1\nhttps://dns.google/dns-query';input.setAttribute('aria-label','DNS серверы');input.style.minHeight='130px';
+ dns.append(input);
+ const replace=field(dns,'Изменить глобальный DNS','false',['false','true']);
+ replace.options[0].textContent='Нет';replace.options[1].textContent='Да';
+ if(data.customDns){input.disabled=true;replace.disabled=true;dns.append(create('p','Расширенный DNS настроен вручную: редактируйте полный JSON.','notice'))}
+ routesBox.append(create('h2','Применение к inbound'),create('p','Существующие правила routing сохраняют приоритет. DNS-перехват проверяется раньше новых правил Psiphon; TCP направляется через SOCKS, UDP для выбранных Psiphon inbound блокируется, если не совпало прежнее правило.','muted'));
+ const groups={dns:[],psiphon:[]};
+ for(const [key,title,selected] of [['dns','DNS: перехват порта 53',data.dnsTags],['psiphon','Psiphon: исходящий TCP',data.psiphonTags]]){
+ const group=create('fieldset'),list=create('div',undefined,'subscription-checks');
+ group.append(create('legend',title));
+ for(const tag of data.inbounds||[]){
+ const label=create('label',undefined,'subscription-choice'),checkbox=create('input');checkbox.type='checkbox';checkbox.value=tag;checkbox.checked=(selected||[]).includes(tag);
+ label.append(checkbox,create('span',tag));list.append(label);groups[key].push(checkbox);
  }
- const docs=create('a','Репозиторий Chara-Freedom/vps-psiphon');docs.href='https://github.com/Chara-Freedom/vps-psiphon';docs.target='_blank';docs.rel='noopener noreferrer';
- ps.append(docs,create('p','Автоматической установки Docker, TUN и стороннего скрипта пока нет. Панель не открывает SOCKS наружу.','muted'));
- view.replaceChildren(web,ps);
+ group.append(button('Выбрать все',()=>groups[key].forEach(c=>c.checked=true)),button('Снять все',()=>groups[key].forEach(c=>c.checked=false)),list);routesBox.append(group);
+ }
+ const chosen=key=>groups[key].filter(c=>c.checked).map(c=>c.value);
+ routesBox.append(button('Применить DNS / Psiphon',async()=>{
+ if(!confirm('Применить правила и перезапустить Xray?'))return;
+ const result=await act(()=>request('egress/apply','POST',{revision:data.revision,servers:input.value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean),replaceDns:replace.value==='true',dnsTags:chosen('dns'),psiphonTags:chosen('psiphon')}));
+ if(result&&view.isConnected)await egressPage();
+ },'primary'));
+ view.replaceChildren(ps,dns,routesBox);
  }catch(e){if(view.isConnected)view.replaceChildren(create('p',e.message,'notice'))}
 }
 async function telemt(){

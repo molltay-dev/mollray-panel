@@ -1,0 +1,125 @@
+"""Regression tests for automatic component provisioning and scoped routing."""
+import base64
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import tomllib
+import unittest
+from unittest.mock import patch
+from urllib.parse import parse_qs,urlsplit
+from test_mvp import load
+import egress
+import provision
+import subscriptions
+
+PATH='mollray-web/'+'a'*20
+DOMAIN='panel.example.com'
+NGINX='server {\n    listen 443 ssl;\n    # MOLLRAY_PUBLIC_FEEDS_V1\n    location @mollray_subscriptions { proxy_pass http://127.0.0.1:50000; }\n}\nserver {\n    listen 52791 ssl;\n    location / { return 404; }\n}\n'
+PS={'configured':True,'state':'active','outbound':{'tag':'psiphon','protocol':'socks','settings':{'servers':[{'address':'127.0.0.1','port':1080}]}}}
+
+def config():
+    return {'inbounds':[{'tag':'a'},{'tag':'b'},{'tag':'c'}],
+            'dns':{'hosts':{'example.org':'1.1.1.1'}},
+            'outbounds':[{'tag':'direct','protocol':'freedom'},{'tag':'deny','protocol':'blackhole'}],
+            'routing':{'rules':[{'type':'field','ip':['10.0.0.0/8'],'outboundTag':'deny'}]}}
+
+class EgressTests(unittest.TestCase):
+    def test_select_independent_inbounds_and_preserve_custom_rules(self):
+        old=config()
+        request={'servers':['1.1.1.1','https://dns.google/dns-query'],'replaceDns':True,'dnsTags':['a','b'],'psiphonTags':['b']}
+        new=egress.apply(old,request,PS)
+        self.assertEqual(new['outbounds'][:2],old['outbounds'])
+        self.assertEqual(new['routing']['rules'][0],old['routing']['rules'][0])
+        self.assertEqual(new['dns']['hosts'],old['dns']['hosts'])
+        self.assertEqual(new['dns']['servers'],request['servers'])
+        self.assertEqual(new['routing']['rules'][1]['inboundTag'],['a','b'])
+        self.assertEqual(new['routing']['rules'][2]['inboundTag'],['b'])
+        self.assertEqual(new['routing']['rules'][3]['outboundTag'],egress.BLOCK_TAG)
+        self.assertEqual(egress.apply(new,request,PS),new)
+        self.assertEqual(egress.read(new)['dnsTags'],['a','b'])
+        self.assertEqual(egress.read(new)['psiphonTags'],['b'])
+        cleared=egress.apply(new,{'servers':request['servers'],'dnsTags':[],'psiphonTags':[]},PS)
+        self.assertEqual(cleared['routing']['rules'],old['routing']['rules'])
+        self.assertEqual(cleared['outbounds'],old['outbounds'])
+        self.assertEqual(cleared['dns']['servers'],request['servers'])
+        self.assertNotIn('servers',old['dns'])
+    def test_invalid_selection_and_resolver_and_unavailable_proxy(self):
+        for req in ({'dnsTags':['missing']},{'psiphonTags':['a','a']},{'dnsTags':['a'],'servers':[]},
+                    {'dnsTags':['a'],'servers':['1.1.1.1']},{'servers':['https://user:pass@dns.example/']},
+                    {'servers':['tls://dns.example']},{'psiphonTags':['a']}):
+            with self.subTest(req=req),self.assertRaises(ValueError):
+                egress.apply(config(),req,{})
+    def test_custom_script_and_managed_tag_collision_not_overwritten(self):
+        cfg=config()
+        cfg['routing']['script']='custom'
+        with self.assertRaises(ValueError):egress.apply(cfg,{},PS)
+        cfg=config()
+        cfg['outbounds'].append({'tag':egress.PSIPHON_TAG,'protocol':'freedom'})
+        with self.assertRaises(ValueError):egress.apply(cfg,{},PS)
+    def test_revision_checked_inside_agent_lock(self):
+        agent=load('backend/agent.py','mollray_egress_test')
+        with tempfile.TemporaryDirectory() as tmp:
+            file=Path(tmp)/'config.json';raw=json.dumps(config()).encode();file.write_bytes(raw)
+            with patch.object(agent,'XRAY_CONFIG',file),patch.object(agent,'integration_status',return_value={'psiphon':PS,'provision':{}}),patch.object(agent,'apply_xray',return_value={'ok':True}) as apply:
+                info=agent.egress_action({'action':'egress_read'})
+                self.assertEqual(info['revision'],hashlib.sha256(raw).hexdigest())
+                with self.assertRaises(agent.ActionError):
+                    agent.egress_action({'action':'egress_apply','revision':'wrong'})
+                apply.assert_not_called()
+                agent.egress_action({'action':'egress_apply','revision':info['revision'],'psiphonTags':['a']})
+                self.assertEqual(json.loads(apply.call_args.args[0])['routing']['rules'][1]['inboundTag'],['a'])
+
+class ProvisionTests(unittest.TestCase):
+    def test_web_config_private_listener_no_control_api_and_valid_toml(self):
+        cfg=tomllib.loads(provision.make_web_config(DOMAIN,'8.8.8.8',18080,PATH,'a'*32))
+        self.assertFalse(cfg['server']['api']['enabled'])
+        self.assertEqual(cfg['server']['listeners'][0]['ip'],'127.0.0.1')
+        self.assertEqual(cfg['web']['carrier'],'https')
+        self.assertEqual(cfg['web']['vhosts'][0]['base_path'],PATH)
+        self.assertEqual(cfg['web']['vhosts'][0]['profiles'][0]['secret_mode'],'dd')
+        with self.assertRaises(ValueError):provision.make_web_config(DOMAIN,'127.0.0.1',18080,PATH,'a'*32)
+    def test_nginx_route_idempotent_preserves_management_and_feeds(self):
+        new=provision.web_route(NGINX,PATH,18080)
+        self.assertEqual(provision.web_route(new,PATH,18080),new)
+        self.assertIn('location ^~ /'+PATH+'/',new)
+        self.assertIn('proxy_pass http://127.0.0.1:18080;',new)
+        self.assertIn('proxy_set_header X-Forwarded-For $remote_addr;',new)
+        self.assertIn('location @mollray_subscriptions',new)
+        self.assertIn('listen 52791 ssl;',new)
+        with self.assertRaises(ValueError):provision.web_route('custom nginx',PATH,18080)
+        with self.assertRaises(ValueError):subscriptions.validate_path('/'+PATH+'/abcdefghijk')
+    def test_managed_link_is_stable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'web.toml';path.write_text(provision.make_web_config(DOMAIN,'8.8.8.8',18080,PATH,'a'*32))
+            with patch.object(provision,'WEB_CONFIG',path),patch.object(provision,'active',return_value=True):
+                status=provision.managed_web_status()
+            link=status['vhosts'][0]['links'][0]['url']
+            query=parse_qs(urlsplit(link).query)
+            self.assertEqual(query['server'],[DOMAIN+'/'+PATH])
+            token=query['secret'][0]
+            self.assertEqual(base64.urlsafe_b64decode(token+'='*(-len(token)%4)),b'\x70\xdd'+bytes.fromhex('a'*32))
+    def test_existing_public_psiphon_never_started(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'psiphon'
+            path.write_text('BIND=0.0.0.0\nSOCKS_PORT=1080\n')
+            with patch.object(provision,'PSIPHON_ENV',path),patch.object(provision,'command') as cmd:
+                with self.assertRaises(provision.ProvisionError):provision.install_psiphon()
+                cmd.assert_not_called()
+            path.write_text('BIND=127.0.0.1\nSOCKS_PORT=1080\n')
+            with patch.object(provision,'PSIPHON_ENV',path),patch.object(provision,'command') as cmd:
+                provision.install_psiphon()
+                cmd.assert_called_once_with('systemctl','enable','--now','vps-psiphon',timeout=60)
+    def test_install_job_separate_from_update(self):
+        with patch.object(provision,'active',return_value=False),patch.object(provision,'command') as cmd:
+            self.assertTrue(provision.start()['ok'])
+            self.assertIn('--no-block',cmd.call_args.args)
+            self.assertEqual(cmd.call_args.args[-2:],('/usr/bin/python3','/opt/mollray/provision.py'))
+    def test_one_component_failure_does_not_skip_other(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            with patch.object(provision,'ROOT',root),patch.object(provision,'STATUS',root/'status.json'),patch.object(provision,'install_web',side_effect=provision.ProvisionError('DNS error')),patch.object(provision,'install_psiphon',return_value='OK'):
+                provision.install_components()
+                state=provision.read_status()
+            self.assertEqual(state['web']['state'],'failed')
+            self.assertEqual(state['psiphon']['state'],'success')

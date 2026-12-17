@@ -427,7 +427,7 @@ class DeploymentTests(unittest.TestCase):
             psiphon=Path(tmp)/'psiphon'
             telemt.write_text('[access.users]\nalice = "0123456789abcdef0123456789abcdef"\n[[server.listeners]]\nip = "127.0.0.1"\nport = 18080\ntransport = "web"\n[web]\nenabled = true\n[[web.vhosts]]\nhost = "proxy.example.com"\nbase_path = "telegram/web"\n[[web.vhosts.profiles]]\nuser = "alice"\nsecret_mode = "dd"\n')
             psiphon.write_text('BIND=127.0.0.1\nSOCKS_PORT=1080\nVERSION=1.5\nEGRESS_REGION=DE\nUNTRUSTED=$(touch /tmp/mollray-test-bad)\n')
-            with patch.object(agent,'TELEMT_CONFIG',telemt),patch.object(agent,'PSIPHON_ENV',psiphon),patch.object(agent,'run',return_value={'message':'active'}) as command:
+            with patch.object(agent,'TELEMT_CONFIG',telemt),patch.object(agent,'PSIPHON_ENV',psiphon),patch.object(agent.provision,'managed_web_status',return_value=None),patch.object(agent.provision,'job_status',return_value={}),patch.object(agent,'run',return_value={'message':'active'}) as command:
                 data=agent.integration_status()
                 command.assert_called_once_with('systemctl','is-active','vps-psiphon',timeout=5)
                 self.assertEqual(data['psiphon']['outbound']['settings']['servers'][0],{'address':'127.0.0.1','port':1080})
