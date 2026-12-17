@@ -227,3 +227,70 @@ test('dashboard renders actual server values and a network-only graph',async()=>
  assert.ok(d.querySelector('.network-tx'));
  }finally{dom.window.close()}
 });
+
+
+test('per-inbound JSON editor preserves other inbounds, outbounds and routing',async()=>{
+ const input=JSON.parse(JSON.stringify(config));
+ input.inbounds.push({...JSON.parse(JSON.stringify(input.inbounds[0])),tag:'second',port:9443});
+ const {dom,d,button,calls}=await setup(input);
+ try{
+ assert.equal(Array.from(d.querySelectorAll('#nav button')).some(b=>b.textContent==='Xray JSON'),false);
+ assert.ok(button('Полный config.json'));
+ button('JSON').click();
+ const editor=d.querySelector('[aria-label="JSON inbound"]');
+ const obj=JSON.parse(editor.value);obj.port=10443;obj.sniffing={enabled:true,destOverride:['http','tls']};
+ editor.value=JSON.stringify(obj);
+ button('Проверить JSON ядром').click();
+ const checked=await waitFor(()=>calls.find(c=>c.url==='api/xray/validate'));
+ const candidate=JSON.parse(JSON.parse(checked.options.body).content);
+ assert.equal(candidate.inbounds[0].port,10443);
+ assert.deepEqual(candidate.inbounds[1],input.inbounds[1]);
+ await waitFor(()=>d.querySelector('#alert').textContent==='Готово');
+ button('Сохранить JSON в черновик').click();button('Применить').click();
+ const saved=await waitFor(()=>calls.find(c=>c.url==='api/xray/apply'));
+ const applied=JSON.parse(JSON.parse(saved.options.body).content);
+ assert.deepEqual(applied.inbounds[0],obj);
+ assert.deepEqual(applied.inbounds[1],input.inbounds[1]);
+ assert.deepEqual(applied.outbounds,input.outbounds);
+ assert.deepEqual(applied.routing,input.routing);
+ await waitFor(()=>d.querySelector('#alert').textContent==='Готово');
+ }finally{dom.window.close()}
+});
+test('subscription picker shows all rows, selects every compatible row across search and clears selection',async()=>{
+ const inboundRows=Array.from({length:42},(_,i)=>({tag:'node-'+i,protocol:'vless',port:8443+i,network:'tcp',security:'reality',eligible:true}));
+ inboundRows.push({tag:'unsupported',protocol:'socks',port:1080,network:'tcp',security:'none',eligible:false,reason:'Протокол пока не поддерживается подписками'});
+ const info={...subscriptionInfo,inbounds:inboundRows};
+ const {dom,d,button,field,calls}=await setup(config,{'api/subscriptions':info,'api/subscription/save':info},'Подписки');
+ try{
+ await waitFor(()=>button('+ Создать подписку'));button('+ Создать подписку').click();
+ assert.equal(d.querySelectorAll('.subscription-choice').length,43);
+ assert.equal(d.querySelectorAll('.subscription-choice input:disabled').length,1);
+ assert.match(d.querySelector('.subscription-choice.unavailable').textContent,/Протокол пока не поддерживается/);
+ const search=field('Поиск inbound');search.value='node-41';search.dispatchEvent(new dom.window.Event('input'));
+ assert.equal(d.querySelectorAll('.subscription-choice:not([hidden])').length,1);
+ button('Выбрать все').click();
+ assert.equal(d.querySelectorAll('.subscription-choice input:checked').length,42);
+ assert.match(d.querySelector('.subscription-select-toolbar').textContent,/Выбрано 42 из 42/);
+ button('Снять все').click();assert.equal(d.querySelectorAll('.subscription-choice input:checked').length,0);
+ button('Выбрать все').click();field('Имя').value='Bulk';
+ button('Сохранить подписку').click();
+ const call=await waitFor(()=>calls.find(c=>c.url==='api/subscription/save'));
+ assert.deepEqual(JSON.parse(call.options.body).tags,inboundRows.slice(0,42).map(r=>r.tag));
+ await waitFor(()=>d.querySelector('#alert').textContent==='Готово');
+ }finally{dom.window.close()}
+});
+test('JSON subscription URL can be exported through INCY and switched back to Base64',async()=>{
+ const record={id:'one',uuid:'new-uuid',name:'Test',path:'/custom/abcdefghijklmn',url:'https://panel.example.com/custom/abcdefghijklmn',enabled:true,tags:['test'],count:1,missing:[]};
+ const {dom,d,button,field,change,calls}=await setup(config,{'api/subscriptions':{...subscriptionInfo,subscriptions:[record]},'api/subscription/crypto':{ok:true,link:'incy://crypt1/test'}},'Подписки');
+ try{
+ await waitFor(()=>button('Ссылки'));button('Ссылки').click();
+ button('JSON подписка').click();
+ assert.equal(d.querySelector('textarea.link').value,record.url+'?format=json');
+ button('INCY crypt1').click();
+ await waitFor(()=>d.querySelector('textarea.link').value==='incy://crypt1/test');
+ const call=calls.find(c=>c.url==='api/subscription/crypto');
+ assert.deepEqual(JSON.parse(call.options.body),{id:'one',provider:'incy',format:'json'});
+ change(field('Формат содержимого'),'links');
+ assert.equal(d.querySelector('textarea.link').value,record.url);
+ }finally{dom.window.close()}
+});
