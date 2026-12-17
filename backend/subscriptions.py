@@ -398,7 +398,7 @@ def project(config,records,domain,key_lookup):
     return result
 
 def admin_list(config,records,domain):
-    keys=('id','uuid','name','path','tags','enabled','count','missing','trafficGb','expires','hwidLimit','ipLimit','usageUp','usageDown','onlineIps')
+    keys=('id','uuid','name','path','tags','enabled','count','missing','trafficGb','expires','hwidLimit','ipLimit','usageUp','usageDown','onlineIps','statsAvailable','statsUpdated')
     return {'ok':True,'domain':domain,'inbounds':inventory_all(config),
             'subscriptions':[dict({k:r.get(k) for k in keys},url='https://'+domain+r['path'],limitReason=limit_reason(r),deviceCount=len(r.get('devices',[]))) for r in records]}
 
