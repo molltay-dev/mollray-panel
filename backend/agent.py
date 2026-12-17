@@ -722,6 +722,20 @@ def egress_action(request):
         new=egress.apply(config,request,integration['psiphon'])
         return apply_xray(json.dumps(new,ensure_ascii=False,indent=2),request['revision'])
 
+def workspace_action(request):
+    with LOCK:
+        raw=XRAY_CONFIG.read_bytes()
+        config=json.loads(raw)
+        revision=hashlib.sha256(raw).hexdigest()
+        if request['action']=='workspace_read':
+            return {'ok':True,'revision':revision,**egress.workspace_read(config)}
+        if request.get('revision')!=revision: raise ActionError('Конфигурация изменилась. Обновите страницу.')
+        candidate=egress.workspace_apply(config,request)
+        content=json.dumps(candidate,ensure_ascii=False,indent=2)
+        if request['action']=='workspace_validate': return validate_xray(content)
+        if candidate==config: return {'ok':True,'revision':revision,'message':'Без изменений.'}
+        return apply_xray(content,revision)
+
 def routing_action(request):
     with LOCK:
         raw=XRAY_CONFIG.read_bytes()
@@ -795,6 +809,7 @@ def dispatch(request):
     if action == 'integrations': return integration_status()
     if action == 'integrations_start': return provision.start()
     if action in ('egress_read','egress_apply'): return egress_action(request)
+    if action in ('workspace_read','workspace_validate','workspace_apply'): return workspace_action(request)
     if action in ('routing_read','routing_validate','routing_apply'): return routing_action(request)
     if action == 'profiles_list': return {'ok':True,'profiles':subscriptions.list_profiles()}
     if action == 'profiles_save':
