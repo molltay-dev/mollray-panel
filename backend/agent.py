@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Privileged local agent. Only allowlisted operations over a group-owned Unix socket."""
 import json
+import base64
 import hashlib
 import time
 import re
@@ -622,11 +623,75 @@ def reality_generate():
     keys = reality_keys({})
     return {**keys, 'target': scan['selected']['target'], 'serverName': scan['selected']['serverName']}
 
+def integration_status():
+    """Read-only detection of existing installations; no external installer execution."""
+    result={'ok':True,'telemtWeb':{'configured':False,'listeners':[],'vhosts':[]},
+            'psiphon':{'configured':False,'outbound':None}}
+    if TELEMT_CONFIG.is_file():
+        try:
+            cfg=tomllib.loads(TELEMT_CONFIG.read_text())
+            web=cfg.get('web',{})
+            users=cfg.get('access',{}).get('users',{})
+            entry=result['telemtWeb']
+            entry['configured']=web.get('enabled',False) is True
+            entry['listeners']=[{'ip':row.get('ip',''),'port':row.get('port')}
+                                for row in cfg.get('server',{}).get('listeners',[])
+                                if row.get('transport')=='web']
+            entry['carrier']=web.get('carrier','https')
+            for vhost in web.get('vhosts',[]):
+                path=vhost.get('base_path','')
+                if not isinstance(path,str) or (path and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9][A-Za-z0-9_-]*)*',path)):
+                    continue
+                hosts=vhost.get('hosts') or [vhost.get('host','')]
+                for host in hosts:
+                    if not isinstance(host,str) or not re.fullmatch(r'[A-Za-z0-9.-]+',host) or '.' not in host:
+                        continue
+                    links=[]
+                    for profile in vhost.get('profiles',[]):
+                        user=profile.get('user')
+                        secret=users.get(user)
+                        mode=profile.get('secret_mode','plain')
+                        if not isinstance(secret,str) or not re.fullmatch(r'[0-9a-fA-F]{32}',secret) or mode not in ('plain','dd'):
+                            continue
+                        value=(b'\xdd' if mode=='dd' else b'')+bytes.fromhex(secret)
+                        target=host+('/'+path if path else '')
+                        if path:
+                            value=base64.urlsafe_b64encode(b'\x70'+value).decode().rstrip('=')
+                        else:
+                            value=value.hex()
+                        links.append({'user':user,'url':'tg://webproxy?'+urllib.parse.urlencode({'server':target,'secret':value})})
+                    entry['vhosts'].append({'host':host,'path':path,'links':links})
+        except (ValueError,OSError,TypeError,AttributeError):
+            result['telemtWeb']['error']='Не удалось прочитать WEB-конфигурацию Telemt.'
+    p=pathlib.Path('/etc/default/vps-psiphon')
+    if p.is_file():
+        entry=result['psiphon']
+        entry['configured']=True
+        data={}
+        for line in p.read_text().splitlines():
+            match=re.fullmatch(r'(BIND|SOCKS_PORT|EGRESS_REGION|VERSION)=([A-Za-z0-9.:_-]*)',line)
+            if match: data[match[1]]=match[2]
+        entry['version']=data.get('VERSION','')
+        entry['region']=data.get('EGRESS_REGION','')
+        state=run('systemctl','is-active','vps-psiphon',timeout=5)
+        entry['state']=state['message'].split('\n')[0]
+        try:
+            addr=ipaddress.ip_address(data.get('BIND',''))
+            port=int(data.get('SOCKS_PORT',''))
+            # Reject wildcard and public listeners; accept only loopback or RFC1918/ULA.
+            private=addr.is_loopback or (addr.version==4 and any(addr in ipaddress.ip_network(n) for n in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16'))) or (addr.version==6 and addr in ipaddress.ip_network('fc00::/7'))
+            if not private or not 1<=port<=65535: raise ValueError()
+            entry['outbound']={'tag':'psiphon','protocol':'socks','settings':{'servers':[{'address':str(addr),'port':port}]}}
+        except ValueError:
+            entry['error']='SOCKS-адрес отсутствует или не является приватным.'
+    return result
+
 def dispatch(request):
     if not isinstance(request, dict):
         raise ActionError('Некорректный запрос.')
     action = request.get('action')
     if action == 'status': return status()
+    if action == 'integrations': return integration_status()
     if action in ('subscriptions_list','subscription_save'): return subscription_action(request)
     if action == 'subscription_access': return subscription_access(request)
     if action == 'update_check': return updater.check()
