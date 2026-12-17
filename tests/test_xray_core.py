@@ -85,3 +85,34 @@ class XrayCoreMatrixTests(unittest.TestCase):
             path=self.root/(name+'.json');path.write_text(json.dumps(value))
             result=subprocess.run([XRAY,'run','-test','-config',str(path)],capture_output=True,text=True,timeout=15)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
+
+    def test_json_subscription_client_configs_validate_with_real_core(self):
+        import subscriptions
+        cfg={'inbounds':[],'outbounds':[{'protocol':'freedom','tag':'direct'}]}
+        for proto in ('vless','vmess','trojan'):
+            for network in ('tcp','ws','grpc','xhttp','httpupgrade','kcp'):
+                for security in ('none','tls','reality'):
+                    tag=proto+'-'+network+'-'+security
+                    stream={'network':network,'security':security}
+                    if network=='ws':stream['wsSettings']={'path':'/test','headers':{'Host':'example.com'}}
+                    if network=='grpc':stream['grpcSettings']={'serviceName':'test','multiMode':True,'authority':'example.com'}
+                    if network=='xhttp':stream['xhttpSettings']={'path':'/test','mode':'stream-up','host':'example.com'}
+                    if network=='httpupgrade':stream['httpupgradeSettings']={'path':'/test','host':'example.com'}
+                    if security=='tls':stream['tlsSettings']={'serverName':'example.com','alpn':['h2']}
+                    if security=='reality':stream['realitySettings']={'privateKey':self.keys['privateKey'],'serverNames':['example.com'],'shortIds':[self.keys['shortId']]}
+                    settings={'clients':[]}
+                    if proto=='vless':settings['decryption']='none'
+                    cfg['inbounds'].append({'tag':tag,'protocol':proto,'port':28000+len(cfg['inbounds']),
+                                            'settings':settings,'streamSettings':stream})
+        tags=[x['tag'] for x in subscriptions.inventory(cfg)]
+        records=subscriptions.mutate(cfg,[],{'operation':'create','name':'CI','tags':tags},'panel.example.com','')
+        feed=subscriptions.project(cfg,records,'panel.example.com',lambda private:self.keys['publicKey'])[0]
+        profiles=json.loads(subscriptions.json_feed(feed))
+        self.assertEqual(len(profiles),len(tags))
+        for profile in profiles:
+            with self.subTest(profile=profile['remarks']):
+                path=self.root/'json-subscription-client.json'
+                path.write_text(json.dumps(profile))
+                result=subprocess.run([XRAY,'run','-test','-config',str(path)],capture_output=True,text=True,timeout=15)
+                self.assertEqual(result.returncode,0,result.stdout+result.stderr)
