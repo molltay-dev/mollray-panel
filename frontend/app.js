@@ -214,6 +214,9 @@ async function subscriptionPage(){
  if(!confirm('Для Happ URL подписки будет отправлен официальному сервису crypto.happ.su. Продолжить?'))return;
  const result=await act(()=>request('subscription/crypto','POST',{id:record.id,provider:'happ',format,consent:true}));
  if(result&&panel.isConnected)set(result.link)
+ }),button('Happ crypt4 (локально)',async()=>{
+ const result=await act(()=>request('subscription/crypto','POST',{id:record.id,provider:'happ4',format}));
+ if(result&&panel.isConnected)set(result.link)
  }),button('INCY crypt1',async()=>{
  const result=await act(()=>request('subscription/crypto','POST',{id:record.id,provider:'incy',format}));
  if(result&&panel.isConnected)set(result.link)
@@ -306,7 +309,7 @@ async function inbounds(){
  function editJson(i){
  if(busy)return;
  if(editing&&!confirm('Закрыть текущую форму без сохранения?'))return;
- const initial=i<0?{tag:'inbound-'+(config.inbounds.length+1),listen:'0.0.0.0',port:8443,protocol:'vless',settings:{decryption:'none',clients:[{id:crypto.randomUUID()}]},streamSettings:{network:'tcp',security:'none'}}:clone(config.inbounds[i]);
+ const initial=i<0?{tag:'inbound-'+(config.inbounds.length+1),listen:'0.0.0.0',port:8443,protocol:'vless',settings:{decryption:'none',clients:[]},streamSettings:{network:'tcp',security:'none'}}:clone(config.inbounds[i]);
  editing=true;form.hidden=false;
  const editor=create('textarea',undefined,'editor inbound-json-editor');
  editor.value=JSON.stringify(initial,null,2);editor.spellcheck=false;
@@ -351,7 +354,7 @@ async function inbounds(){
  if(old.protocol&&!protocols.includes(old.protocol))protocols.push(old.protocol);
  const proto=field(basic,'Протокол',old.protocol||'vless',protocols);
  const port=field(basic,'Порт',old.port||8443,null,'number'),listen=field(basic,'Listen',old.listen||'0.0.0.0');
- const protocolBox=create('fieldset'),clientBox=create('div'),clientTitle=create('legend','Протокол и клиенты');protocolBox.append(clientTitle,clientBox);form.append(protocolBox);
+ const protocolBox=create('fieldset'),clientBox=create('div'),clientTitle=create('legend','Настройки протокола');protocolBox.append(clientTitle,clientBox);form.append(protocolBox);
  const networkBox=create('fieldset');networkBox.append(create('legend','Транспорт'));form.append(networkBox);
  const networks=['tcp','raw','kcp','ws','grpc','httpupgrade','xhttp'];
  if(stream.network&&!networks.includes(stream.network))networks.push(stream.network);
@@ -410,7 +413,16 @@ async function inbounds(){
  if(!['vless','vmess','trojan','socks','http'].includes(p)){
  clientBox.append(create('p','Для этого протокола используйте JSON; исходные настройки сохранены.','muted'));readProtocol=()=>original;return
  }
- const accounts=['socks','http'].includes(p), key=accounts?'accounts':'clients';
+ if(['vless','vmess','trojan'].includes(p)){
+ const key='users' in original&&!('clients' in original)?'users':'clients';
+ const records=clone(original[key]||[]);
+ clientBox.append(create('p','Клиенты назначаются в разделе «Подписки». UUID и пароль создаются при создании подписки. Существующие клиенты сохраняются: '+records.length+'.','muted'));
+ readProtocol=()=>{const out={...original,[key]:clone(records)};
+ if(p==='vless')out.decryption=original.decryption??'none';
+ return out};
+ return
+ }
+ const accounts=['socks','http'].includes(p), key='accounts';
  const records=clone(original[key]||[]);
  if(p==='vless'&&original.flow)for(const record of records)record.flow=record.flow||original.flow;
  if(!records.length&&!accounts)records.push(p==='trojan'?{password:hexSecret()}:{id:crypto.randomUUID()});
@@ -562,7 +574,13 @@ async function inbounds(){
  if(!sec.value)throw Error('Выберите совместимый режим безопасности');
  if(sec.value==='reality'&&!supportedReality.has(net.value))throw Error('REALITY не поддерживается выбранным транспортом');
  const protocolSettings=readProtocol();
- if(proto.value==='vless'&&!visionAllowed()&&protocolSettings.clients?.some(c=>c.flow==='xtls-rprx-vision'))throw Error('Для выбранного транспорта/защиты уберите Vision Flow у клиентов или выберите TCP/RAW с TLS/REALITY');
+ if(proto.value==='vless'){
+ const clients=protocolSettings.clients||protocolSettings.users||[];
+ if(clients.some(c=>/^sub-[0-9a-f]{32}$/.test(c.email||''))){
+ for(const c of clients)if(/^sub-[0-9a-f]{32}$/.test(c.email||''))c.flow=visionAllowed()?'xtls-rprx-vision':'';
+ }
+ if(!visionAllowed()&&(protocolSettings.flow==='xtls-rprx-vision'||clients.some(c=>c.flow==='xtls-rprx-vision')))throw Error('У существующего клиента Vision Flow. Выберите TCP/RAW с TLS/REALITY или измените legacy-клиента через JSON.');
+ }
  const networkSettings=readNetwork();
  if(['kcp','mkcp'].includes(net.value)){
  const ranges={mtu:[21,65507],tti:[10,1000],uplinkCapacity:[1,100000],downlinkCapacity:[1,100000],cwndMultiplier:[1,1000],maxSendingWindow:[21,4294967295]};
