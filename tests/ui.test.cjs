@@ -67,7 +67,8 @@ test('inbound forms render only relevant options and retain untouched fields',as
  assert.ok(field('Метод'));
  assert.equal(field('UUID'),undefined);
  change(field('Протокол'),'vless');
- assert.equal(field('UUID').value,config.inbounds[0].settings.clients[0].id);
+ assert.equal(field('UUID'),undefined);
+ assert.match(d.querySelector('#view').textContent,/Клиенты назначаются в разделе/);
  button('Сохранить в черновик').click();
  button('Применить').click();
  const call=await waitFor(()=>calls.find(c=>c.url==='api/xray/apply'));
@@ -123,12 +124,10 @@ test('security choices follow transport; no silent downgrade, Vision disabled on
  button('Сохранить в черновик').click();
  assert.match(d.querySelector('#alert').textContent,/совместимый режим/);
  change(field('Режим'),'tls');
- assert.equal(field('Flow').querySelector('[value="xtls-rprx-vision"]').disabled,true);
+ assert.equal(field('Flow'),undefined);
  assert.ok(field('Сертификат'));
  button('Сохранить в черновик').click();
  assert.match(d.querySelector('#alert').textContent,/Vision Flow/);
- change(field('Flow'),'');
- assert.equal(field('Flow').querySelector('[value="xtls-rprx-vision"]'),null);
  change(field('Тип'),'xhttp');
  assert.ok(Array.from(field('Режим').options).some(o=>o.value==='reality'));
  }finally{dom.window.close()}
@@ -195,7 +194,7 @@ test('subscription form sends selected inbound and custom path, not client secre
  button('Сохранить подписку').click();
  await waitFor(()=>button('Ссылки'));
  const call=calls.find(c=>c.url==='api/subscription/save');
- assert.deepEqual(JSON.parse(call.options.body),{operation:'create',name:'Test',path:'/custom/abcdefghijklmn',enabled:true,tags:['test']});
+ assert.deepEqual(JSON.parse(call.options.body),{operation:'create',name:'Test',path:'/custom/abcdefghijklmn',enabled:true,tags:['test'],trafficGb:0,expires:'',hwidLimit:0,ipLimit:0});
  button('Ссылки').click();
  assert.equal(d.querySelector('textarea.link').value,saved.subscriptions[0].url);
  }finally{dom.window.close()}
@@ -292,5 +291,42 @@ test('JSON subscription URL can be exported through INCY and switched back to Ba
  assert.deepEqual(JSON.parse(call.options.body),{id:'one',provider:'incy',format:'json'});
  change(field('Формат содержимого'),'links');
  assert.equal(d.querySelector('textarea.link').value,record.url);
+ }finally{dom.window.close()}
+});
+
+test('new VLESS/Trojan inbound has no manually generated client',async()=>{
+ const {dom,d,button,field,change,calls}=await setup();
+ try{
+ button('+ Добавить inbound').click();
+ assert.equal(field('UUID'),undefined);
+ assert.equal(button('+ Клиент'),undefined);
+ change(field('Протокол'),'trojan');
+ assert.equal(button('+ Клиент'),undefined);
+ assert.equal(field('Пароль'),undefined);
+ button('Сохранить в черновик').click();button('Применить').click();
+ const call=await waitFor(()=>calls.find(c=>c.url==='api/xray/apply'));
+ const applied=JSON.parse(JSON.parse(call.options.body).content);
+ assert.deepEqual(applied.inbounds.at(-1).settings.clients,[]);
+ assert.deepEqual(applied.inbounds[0],config.inbounds[0]);
+ await waitFor(()=>d.querySelector('#alert').textContent==='Готово');
+ }finally{dom.window.close()}
+});
+test('subscription form saves limits and local Happ fallback requests selected format',async()=>{
+ const record={id:'one',uuid:'new-uuid',name:'Test',path:'/custom/abcdefghijklmn',url:'https://panel.example.com/custom/abcdefghijklmn',enabled:true,tags:['test'],count:1,missing:[],trafficGb:50,expires:'2099-12-31',hwidLimit:2,ipLimit:3};
+ const info={...subscriptionInfo,subscriptions:[record]};
+ const {dom,d,button,field,calls}=await setup(config,{'api/subscriptions':info,'api/subscription/save':info,'api/subscription/crypto':{ok:true,link:'happ://crypt4/test'}},'Подписки');
+ try{
+ await waitFor(()=>button('Правка'));button('Правка').click();
+ assert.equal(field('Трафик, ГБ (0 = без лимита)').value,'50');
+ field('Трафик, ГБ (0 = без лимита)').value='100';
+ field('HWID (0 = без лимита)').value='4';
+ button('Сохранить подписку').click();
+ const call=await waitFor(()=>calls.find(c=>c.url==='api/subscription/save'));
+ const saved=JSON.parse(call.options.body);
+ assert.equal(saved.trafficGb,100);assert.equal(saved.hwidLimit,4);assert.equal(saved.ipLimit,3);assert.equal(saved.expires,'2099-12-31');
+ await waitFor(()=>d.querySelector('#alert').textContent==='Готово');
+ button('Ссылки').click();button('JSON подписка').click();button('Happ crypt4 (локально)').click();
+ await waitFor(()=>d.querySelector('textarea.link').value==='happ://crypt4/test');
+ assert.deepEqual(JSON.parse(calls.find(c=>c.url==='api/subscription/crypto').options.body),{id:'one',provider:'happ4',format:'json'});
  }finally{dom.window.close()}
 });
