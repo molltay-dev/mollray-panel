@@ -13,7 +13,7 @@ async function request(route,method='GET',payload){const headers={'Accept':'appl
 async function act(fn,success){if(busy)return;busy=true;clearFlash();try{const result=await fn();flash(result.message||success||'Готово');return result}catch(error){flash(error.message,true)}finally{busy=false}}
 function loading(){return create('p','Загрузка данных с VPS…','muted')}
 function root(){const view=create('div');view.append(loading());$('view').replaceChildren(view);return view}
-function selectPage(next){if(!routes[next])return;if(leaveGuard&&!leaveGuard())return;leaveGuard=null;page=next;clearFlash();render()}
+function selectPage(next){if(busy||!routes[next])return;if(leaveGuard&&!leaveGuard())return;leaveGuard=null;page=next;clearFlash();render()}
 function navigation(){const nav=$('nav');nav.replaceChildren();for(const [key,label] of Object.entries(routes)){if(key==='xray')continue;nav.append(button(label,()=>selectPage(key),page===key||(page==='xray'&&key==='inbounds')?'active':''))}}
 function bytes(value){
  if(!Number.isFinite(value))return '—';
@@ -112,7 +112,7 @@ async function website(){const view=root();try{const data=await request('site');
 async function logs(){const view=root();const box=create('section',undefined,'box');const controls=create('div',undefined,'toolbar');const select=create('select');for(const s of ['nginx','xray','telemt','mollray-panel','mollray-agent']){const opt=create('option',s);opt.value=s;select.append(opt)}const output=create('pre','', 'log');const refresh=async()=>{output.textContent='Получение журнала…';try{const result=await request('logs?service='+encodeURIComponent(select.value));output.textContent=result.content||'Журнал пуст.'}catch(error){output.textContent=error.message}};controls.append(select,button('↻ Обновить журнал',refresh));select.onchange=refresh;box.append(create('h2','Журналы сервисов'),create('p','Последние 75 строк. Секреты могут встречаться в журналах сторонних сервисов — не публикуйте их.','muted'),controls,output);view.replaceChildren(box);await refresh()}
 function about(){const view=$('view');const box=create('section',undefined,'box');box.append(create('h2','Developer MVP'),create('p','Этот выпуск обеспечивает реальные статусы, управление разрешёнными службами, редактирование Xray JSON и HTML сайта, диагностику Nginx и просмотр журналов.','muted'),create('p','Developer v0.5: подписки, мастер REALITY, метрики сервера и обновления панели. WireGuard/AmneziaWG, DNS, маршрутизация, мультихопы и multi-VPS пока не реализованы.','muted'),create('p','Безопасность: веб-процесс работает без root, операции выполняет ограниченный агент через локальный Unix-сокет. Панель доступна только после входа.','muted'));view.replaceChildren(box)}
 async function render(){navigation();$('title').textContent=routes[page];const current=page;switch(current){case 'overview':return overview();case 'inbounds':return inbounds();case 'subscriptions':return subscriptionPage();case 'updates':return updatePage();case 'telemt':return telemt();case 'integrations':return integrationsPage();case 'egress':return egressPage();case 'xray':return xray();case 'services':return services();case 'website':return website();case 'logs':return logs();default:return about()}}
-$('refresh').onclick=()=>{if(leaveGuard&&!leaveGuard())return;leaveGuard=null;render()};(async()=>{try{const res=await request('session');csrf=res.csrf;await render()}catch(error){flash(error.message,true)}})();
+$('refresh').onclick=()=>{if(busy)return;if(leaveGuard&&!leaveGuard())return;leaveGuard=null;render()};(async()=>{try{const res=await request('session');csrf=res.csrf;await render()}catch(error){flash(error.message,true)}})();
 
 function field(parent,label,value='',options=null,type='text'){
  const wrap=create('label',undefined,'field');wrap.append(create('span',label));
@@ -283,7 +283,7 @@ async function updatePage(){
 async function inbounds(){
  const view=root();
  try{
- const data=await request('xray');
+ const data=await request('xray');if(!view.isConnected)return;
  let config=JSON.parse(data.content);
  if(config.inbounds===undefined)config.inbounds=[];
  if(!Array.isArray(config.inbounds))throw Error('inbounds должен быть массивом');
@@ -296,7 +296,8 @@ async function inbounds(){
  const top=create('div',undefined,'toolbar inbound-toolbar');
  top.append(button('+ Добавить inbound',()=>edit(-1),'primary'),button('+ Inbound JSON',()=>editJson(-1)),button('Полный config.json',()=>selectPage('xray')));
  box.append(top,summary);
- if(missingOutbound)box.append(create('p','В конфигурации отсутствовал исходящий маршрут. При следующем сохранении будет добавлен direct (freedom).','notice'));
+ const outboundNotice=create('p','В конфигурации отсутствовал исходящий маршрут. При следующем сохранении будет добавлен direct (freedom).','notice');
+ if(missingOutbound)box.append(outboundNotice);
  box.append(list);
  let revision=data.revision;
  function candidateConfig(){
@@ -333,6 +334,7 @@ async function inbounds(){
  saving=false;finish();draw();return true
  }
  function draw(){
+ outboundNotice.hidden=Array.isArray(config.outbounds)&&config.outbounds.length>0;
  summary.textContent=config.inbounds.length+' подключений · Конфигурация VPS';
  list.replaceChildren();
  const table=create('table',undefined,'inbound-table connection-table');
@@ -658,14 +660,37 @@ async function inbounds(){
  draw();form.hidden=true;view.replaceChildren(box,form);
  }catch(e){view.replaceChildren(create('div',e.message,'notice'))}
 }
-function provisionStatus(box,data,key){
- const job=data.provision||{}, item=job.components?.[key];
- if(item)box.append(create('p',item.state+' — '+item.message,item.state==='failed'?'notice':'muted'));
- if(job.active)box.append(create('p','Установка компонентов выполняется. Обновите статус.','muted'));
- else box.append(button('Установить / восстановить компоненты',async()=>{
- 
- const result=await act(()=>request('integrations/start','POST',{}));if(result)render()
+function provisionStatus(box,data,key,onReady){
+ const status=create('div',undefined,'provision-status');
+ box.append(status);
+ const names={queued:'В очереди',running:'Проверяется',success:'Успешно',failed:'Ошибка',interrupted:'Прервано'};
+ function draw(job){
+ status.replaceChildren();
+ const item=job.components?.[key];
+ if(item){
+ status.append(create('p',(names[item.state]||item.state)+' — '+item.message,item.state==='failed'?'notice':'muted'));
+ if(item.updated)status.append(create('p','Последняя проверка: '+new Date(item.updated*1000).toLocaleString('ru-RU'),'small muted'));
+ }
+ if(job.active){
+ status.append(create('p','Статус обновляется автоматически.','small muted'));
+ return
+ }
+ status.append(button('Установить / восстановить компоненты',async()=>{
+ const result=await act(()=>request('integrations/start','POST',{}));
+ if(result&&status.isConnected){draw({active:true,components:{[key]:{state:'queued',message:'Задача запущена.'}}});setTimeout(()=>poll(true),2000)}
  },'primary'));
+ }
+ async function poll(wasActive){
+ if(!status.isConnected)return;
+ try{
+ const current=await request('integrations');if(!status.isConnected)return;
+ const job=current.provision||{};draw(job);
+ if(wasActive&&!job.active&&onReady){onReady();return}
+ if(job.active)setTimeout(()=>poll(true),2500);
+ }catch(e){if(status.isConnected){status.replaceChildren(create('p','Статус недоступен: '+e.message,'notice'));setTimeout(()=>poll(wasActive),5000)}}
+ }
+ const job=data.provision||{};draw(job);
+ if(job.active)setTimeout(()=>poll(true),2500)
 }
 async function integrationsPage(){
  const view=root();
@@ -675,7 +700,7 @@ async function integrationsPage(){
  web.append(create('h2','Telegram WEB Proxy'),create('p','Отдельный экземпляр Telemt WEB, HTTPS через существующий Nginx:443. Native MTProto остаётся без изменений.','muted'),
  create('p',w.active?'Служба WEB работает':w.configured?'WEB настроен, состояние проверьте':'WEB не настроен',w.active?'pill up':'pill down'));
  if(w.error)web.append(create('p',w.error,'notice'));
- provisionStatus(web,data,'web');
+ provisionStatus(web,data,'web',()=>{if(view.isConnected)integrationsPage()});
  for(const item of w.listeners||[])web.append(create('p','Приватный listener: '+item.ip+':'+item.port));
  for(const vhost of w.vhosts||[]){
  const row=create('div',undefined,'box');row.append(create('h3',vhost.host+(vhost.path?'/'+vhost.path:'')));
@@ -695,7 +720,7 @@ async function egressPage(){
  const data=await request('egress');if(!view.isConnected)return;
  const ps=create('section',undefined,'box'),dns=create('section',undefined,'box'),routesBox=create('section',undefined,'box');
  const p=data.psiphon||{};
- ps.append(create('h2','Psiphon / Chara-Freedom'),create('p',p.state==='active'?'Служба Psiphon активна':p.configured?'Psiphon установлен, но не активен':'Psiphon не установлен',p.state==='active'?'pill up':'pill down'));
+ ps.append(create('h2','Psiphon / Chara-Freedom'),create('p',p.state==='active'?'Служба Psiphon активна (проверка службы) ':p.configured?'Psiphon установлен, но не активен':'Psiphon не установлен',p.state==='active'?'pill up':'pill down'));
  provisionStatus(ps,data,'psiphon');
  if(p.error)ps.append(create('p',p.error,'notice'));
  if(p.outbound){const server=p.outbound.settings.servers[0];ps.append(create('p','SOCKS: '+server.address+':'+server.port+' · '+(p.region||'auto')+' · '+(p.version||'—')))}
@@ -705,7 +730,7 @@ async function egressPage(){
  const replace=field(dns,'Изменить глобальный DNS','false',['false','true']);
  replace.options[0].textContent='Нет';replace.options[1].textContent='Да';
  if(data.customDns){input.disabled=true;replace.disabled=true;dns.append(create('p','Расширенный DNS настроен вручную: редактируйте полный JSON.','notice'))}
- routesBox.append(create('h2','Применение к inbound'),create('p','Существующие правила routing сохраняют приоритет. DNS-перехват проверяется раньше новых правил Psiphon; TCP направляется через SOCKS, UDP для выбранных Psiphon inbound блокируется, если не совпало прежнее правило.','muted'));
+ routesBox.append(create('h2','Применение к inbound'),create('p','Существующие правила routing сохраняют приоритет. Отметки отражают сохранённую конфигурацию; активность SOCKS не означает, что клиентский трафик проходит через него. DNS-перехват проверяется раньше новых правил Psiphon; TCP направляется через SOCKS, UDP для выбранных Psiphon inbound блокируется, если не совпало прежнее правило.','muted'));
  const groups={dns:[],psiphon:[]};
  for(const [key,title,selected] of [['dns','DNS: перехват порта 53',data.dnsTags],['psiphon','Psiphon: исходящий TCP',data.psiphonTags]]){
  const group=create('fieldset'),list=create('div',undefined,'subscription-checks');
