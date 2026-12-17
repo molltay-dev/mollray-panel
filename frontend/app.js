@@ -833,7 +833,7 @@ async function routingPage(){
  if(data.dnsRule||data.psiphonFallback)box.append(create('p','Активные управляемые маршруты: '+[data.dnsRule?'DNS':null,data.psiphonFallback?'Psiphon по inbound':null].filter(Boolean).join(', '),'muted'));
  if(!targets.has(psiphon))box.append(create('p','Psiphon пока не доступен для выбора. Проверить его можно в DNS / Psiphon.','small muted'));
  const add=button('+ Добавить правило',()=>edit(-1),'primary');
- box.append(add,status,list,controls);
+ box.append(add,button('Пресет: только домены Telegram',()=>telegramPreset()),status,list,controls);
  const payload=()=>({revision:data.revision,rules:rows,domainStrategy:strategy.value});
  const validate=button('Проверить правила',()=>act(()=>request('routing/validate','POST',payload())));
  const save=button('Сохранить правила',async()=>{
@@ -861,6 +861,20 @@ async function routingPage(){
  }
  card.append(heading,conditions,actions);list.append(card);
  });
+ }
+ function telegramPreset(){
+ if(editing||busy)return;
+ if(!(data.inbounds||[]).length){flash('Сначала создайте inbound с уникальным тегом.',true);return}
+ editing=true;box.hidden=true;form.hidden=false;form.replaceChildren(create('h2','Пресет: только домены Telegram'));
+ const inbound=field(form,'Ограничить inbound',data.inbounds[0],data.inbounds);
+ form.append(create('p','Будут добавлены два правила: разрешить перечисленные домены и блокировать остальные назначения выбранного inbound. Ручные правила JSON и DNS сохраняют приоритет. Telegram может подключаться по IP без имени: это строгий доменный список, а не гарантированно рабочий полноценный Telegram.','notice'));
+ const close=()=>{editing=false;form.hidden=true;box.hidden=false};
+ form.append(button('Добавить правила',()=>{
+ const scope=[inbound.value];
+ rows.unshift({outboundTag:direct,domain:['domain:telegram.org','domain:t.me','domain:telegram.me','domain:telegra.ph','domain:telesco.pe'],inboundTag:scope},
+ {outboundTag:block,inboundTag:scope});
+ dirty=true;close();draw()
+ },'primary'),button('Отмена',close));
  }
  function move(i,n){const j=i+n;if(j<0||j>=rows.length)return;[rows[i],rows[j]]=[rows[j],rows[i]];dirty=true;draw()}
  function edit(i){
@@ -910,7 +924,7 @@ async function telemt(){
  const view=root();
  try{
  const data=await request('telemt'),box=create('section',undefined,'box'),grid=create('div',undefined,'grid2');
- box.append(button('← Telegram Proxy',()=>telegramPage()),create('h2','MTProto / Telemt'),grid);
+ box.append(button('← Telegram Proxy',()=>selectPage('telemt')),create('h2','MTProto / Telemt'),grid);
  const domain=field(grid,'TLS-домен маскировки',data.domain),port=field(grid,'Порт',data.port,null,'number'),host=field(grid,'Адрес подключения (для экспорта)',location.hostname);
  const rows=create('div'),records=Object.entries(data.users).map(([name,secret])=>({name,secret}));
  let dirty=false;
