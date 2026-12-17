@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Authenticated developer-only interface for MollRay; listener is loopback-only."""
+"""Authenticated developer-only interface for mollray; listener is loopback-only."""
 import base64
 import io
 import hashlib
@@ -38,12 +38,12 @@ LOGIN_HTML = '''<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>MollRay — Вход</title>
+  <title>mollray — Вход</title>
   <link rel="stylesheet" href="{base}style.css">
 </head>
 <body class="login-page">
   <header class="login-header">
-    <div class="brand">◈ MollRay <small>DEVELOPER</small></div>
+    <div class="brand">◈ mollray <small>DEVELOPER</small></div>
     <span class="login-header-caption">Панель управления</span>
   </header>
   <main class="login-main">
@@ -65,7 +65,7 @@ LOGIN_HTML = '''<!doctype html>
         <button type="submit" class="primary">Войти</button>
       </form>
     </section>
-    <p class="login-footer muted">MollRay · Developer</p>
+    <p class="login-footer muted">mollray · Developer</p>
   </main>
 </body>
 </html>'''
@@ -136,7 +136,7 @@ VE0tje7twWXL5Gb1sfcXRzsCAwEAAQ==
         def redirect_request(self,*args,**kwargs):
             return None
     req=urllib.request.Request('https://crypto.happ.su/api-v2.php',
-        data=json.dumps({'url':url}).encode(),headers={'Content-Type':'application/json','Accept':'application/json, text/plain, */*','User-Agent':'MollRay/0.6'},method='POST')
+        data=json.dumps({'url':url}).encode(),headers={'Content-Type':'application/json','Accept':'application/json, text/plain, */*','User-Agent':'mollray/0.6'},method='POST')
     try:
         # Only the selected public subscription URL is sent; never keys or admin URL.
         with urllib.request.build_opener(NoRedirect()).open(req,timeout=12) as response:
@@ -404,5 +404,5 @@ if __name__ == '__main__':
     if not BASE.startswith('/') or not BASE.endswith('/') or BASE.count('/') < 3:
         raise SystemExit('MOLLRAY_PANEL_PATH неверный.')
     with Threaded(('127.0.0.1', PORT), Handler) as httpd:
-        print('MollRay UI listening on 127.0.0.1:' + str(PORT), flush=True)
+        print('mollray UI listening on 127.0.0.1:' + str(PORT), flush=True)
         httpd.serve_forever()
