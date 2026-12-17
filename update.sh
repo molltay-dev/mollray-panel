@@ -40,7 +40,7 @@ restore() {
     trap - EXIT
     if (( rollback )); then
         echo 'Ошибка проверки новой версии. Восстанавливаем предыдущие файлы и Nginx.' >&2
-        for f in subscriptions.py metrics.py updater.py deploy.py provision.py egress.py COMMIT; do
+        for f in subscriptions.py metrics.py updater.py deploy.py provision.py egress.py protocols.py native_vpn.py COMMIT; do
             [[ -e "$BACKUP/app/$f" ]] || rm -f "/opt/mollray/$f"
         done
         [[ -d "$BACKUP/app/incy_link_encoder" ]] || rm -rf /opt/mollray/incy_link_encoder
@@ -54,7 +54,7 @@ restore() {
 trap restore EXIT
 rollback=1
 
-install -m 0755 backend/agent.py backend/server.py backend/subscriptions.py backend/metrics.py backend/updater.py backend/deploy.py backend/provision.py backend/egress.py /opt/mollray/
+install -m 0755 backend/agent.py backend/server.py backend/subscriptions.py backend/metrics.py backend/updater.py backend/deploy.py backend/provision.py backend/egress.py backend/protocols.py backend/native_vpn.py /opt/mollray/
 install -d -m 0755 /opt/mollray/incy_link_encoder
 install -m 0644 backend/incy_link_encoder/__init__.py backend/incy_link_encoder/_keymat.py backend/incy_link_encoder/LICENSE /opt/mollray/incy_link_encoder/
 install -m 0644 frontend/index.html frontend/style.css frontend/app.js /opt/mollray/frontend/
