@@ -90,3 +90,16 @@ body.login-page{display:flex;flex-direction:column;min-height:100vh;min-height:1
 .routing-input{width:100%;min-height:96px;font-family:monospace;font-size:14px;resize:vertical;box-sizing:border-box}
 .routing-form>.toolbar{position:sticky;bottom:0;background:#fff;border-top:1px solid var(--line);padding:10px 0;margin-top:12px;z-index:2;justify-content:flex-end}
 @media(max-width:760px){.routing-rule .toolbar button{min-height:36px}.routing-input{font-size:16px}.routing-form .field select,.routing-form .field input{font-size:16px}}
+
+/* v0.9 routing workbench: table on desktop, readable rows on mobile. */
+.routing-tabs{justify-content:flex-start;gap:6px;border-bottom:1px solid var(--line);padding-bottom:10px;margin-bottom:12px}
+.routing-table,.vpn-client-table{width:100%;border-collapse:collapse;table-layout:auto;margin:10px 0}
+.routing-table th,.routing-table td,.vpn-client-table th,.vpn-client-table td{padding:9px 10px;border:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}
+.routing-table th,.vpn-client-table th{background:#eee;text-align:left}
+.routing-table .routing-rule-heading{background:#f7f7f7;min-width:120px}
+.routing-table .routing-actions{min-width:140px}
+.routing-actions button,.vpn-client-table button{margin:2px;white-space:normal}
+.routing-table .routing-conditions{max-width:550px}
+.vpn-engine fieldset{margin-top:12px}
+.vpn-engine .box{margin:10px 0}
+@media(max-width:760px){.routing-tabs button{flex:1 1 40%;min-height:40px}.routing-table,.routing-table tbody,.vpn-client-table,.vpn-client-table tbody{display:block;width:100%;min-width:0}.routing-table tr,.vpn-client-table tr{display:block;border:1px solid var(--line);margin:8px 0}.routing-table tr:has(th),.vpn-client-table tr:has(th){display:none}.routing-table td,.vpn-client-table td{display:block;min-width:0!important;max-width:none!important;border:0;border-bottom:1px solid #eee;padding:8px 10px}.routing-actions button,.vpn-client-table button{min-height:36px}.routing-table .routing-rule-heading{border-bottom:1px solid var(--line)}}
