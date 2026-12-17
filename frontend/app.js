@@ -672,7 +672,7 @@ async function egressPage(){
  provisionStatus(ps,data,'psiphon');
  if(p.error)ps.append(create('p',p.error,'notice'));
  if(p.outbound){const server=p.outbound.settings.servers[0];ps.append(create('p','SOCKS: '+server.address+':'+server.port+' · '+(p.region||'auto')+' · '+(p.version||'—')))}
- dns.append(create('h2','DNS Xray'),create('p','Один IP или URL DoH/DoT/TCP на строку. Системный DNS VPS не меняется. Список DNS глобален для Xray; перехват обычных A/AAAA запросов на порт 53 включается только для отмеченных inbound. Другие типы DNS-запросов отклоняются.','muted'));
+ dns.append(create('h2','DNS Xray'),create('p','Один IP или URL DoH/DoQ/TCP на строку. Системный DNS VPS не меняется. Список DNS глобален для Xray; перехват обычных A/AAAA запросов на порт 53 включается только для отмеченных inbound. Другие типы DNS-запросов отклоняются.','muted'));
  const input=create('textarea',undefined,'editor');input.value=(data.servers||[]).join('\n');input.placeholder='1.1.1.1\nhttps://dns.google/dns-query';input.setAttribute('aria-label','DNS серверы');input.style.minHeight='130px';
  dns.append(input);
  const replace=field(dns,'Изменить глобальный DNS','false',['false','true']);
