@@ -386,7 +386,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             for key in ('revision','section','items'):
                 if key in request: payload[key]=request[key]
         if action == 'vpn_action':
-            for key in ('operation','kind','revision','port','name','tag','url','fingerprint'):
+            for key in ('operation','kind','revision','port','name','tag','url','fingerprint','version','params'):
                 if key in request: payload[key]=request[key]
         if action == 'profiles_save':
             for key in ('operation','id','name','default','rules'):
