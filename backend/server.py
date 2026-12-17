@@ -105,7 +105,13 @@ def encrypted_subscription(request):
     url='https://'+SITE_DOMAIN+record['path']
     format=request.get('format','links')
     if format not in ('links','json'): raise ValueError('Неизвестный формат подписки.')
-    if format=='json': url+='?format=json'
+    query={}
+    if format=='json': query['format']='json'
+    if request.get('node'):
+        node=request['node']
+        if not isinstance(node,str) or node not in record['tags']: raise ValueError('Подключение не найдено.')
+        query['node']=node
+    if query: url+='?'+urllib.parse.urlencode(query)
     provider=request.get('provider')
     if provider=='incy':
         from incy_link_encoder import encrypt_link
@@ -207,6 +213,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (OSError,ValueError):
             return self.respond(503,b'Unavailable','text/plain; charset=utf-8')
         if not record: return self.respond(404,b'Not found','text/plain; charset=utf-8')
+        query=urllib.parse.parse_qs(parsed.query)
+        if 'node' in query:
+            try:
+                if len(query['node'])!=1: raise ValueError()
+                record=subscriptions.select_feed_node(record,query['node'][0])
+            except (ValueError,TypeError,KeyError):
+                return self.respond(404,b'Not found','text/plain; charset=utf-8')
         title='base64:'+base64.b64encode(record['name'].encode()).decode()
         headers={'profile-title':title,'profile-update-interval':'12','subscription-userinfo':subscriptions.usage_header(record)}
         json_format=urllib.parse.parse_qs(parsed.query).get('format')==['json']
