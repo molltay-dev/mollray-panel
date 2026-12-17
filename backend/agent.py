@@ -461,7 +461,8 @@ def prepare_certificate(name, install_hook=True):
     return {'ok': True, 'certificateFile': str(destination / 'fullchain.pem'), 'keyFile': str(destination / 'privkey.pem'), 'message': 'Сертификат скопирован с закрытыми правами для Xray. Обновление Certbot подключено.'}
 
 def renew_certificates():
-    native_vpn.renew_trust()
+    try: native_vpn.renew_trust()
+    except (OSError,ValueError) as error: print('TrustTunnel certificate renewal failed:',str(error),flush=True)
     if not XRAY_TLS.is_dir():
         return
     renewed = os.environ.get('RENEWED_LINEAGE')
@@ -791,6 +792,15 @@ def vpn_action(request):
             return {'ok':True,'revision':revision,'xray':protocols.managed(config),'native':native_vpn.status()}
         host,_=subscriptions.site_settings()
         kind=request.get('kind')
+        if request.get('operation')=='create' and kind in ('wireguard','outline-compatible','openvpn','amneziawg','trusttunnel'):
+            port=protocols.valid_port(request.get('port'))
+            if any(row.get('port')==port for row in config.get('inbounds',[])):
+                raise ActionError('Порт уже зарезервирован в Xray.')
+            for engine in native_vpn.INSTALLABLE:
+                state=native_vpn.read_state(engine)
+                if state and state.get('port')==port: raise ActionError('Порт уже зарезервирован другим VPN.')
+            if kind in ('wireguard','outline-compatible'):
+                native_vpn.port_available(port,tcp=kind=='outline-compatible')
         if kind in ('wireguard','outline-compatible'):
             if request.get('revision')!=revision: raise ActionError('Конфигурация изменилась. Обновите страницу.')
             candidate,export=protocols.change(config,request,host)
