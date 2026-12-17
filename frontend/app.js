@@ -817,6 +817,8 @@ async function routingPage(){
  for(const o of target.options)o.textContent=label(o.value);
  const network=field(grid,'Сеть',old.network||'',['','tcp','udp','tcp,udp']);
  network.options[0].textContent='Любая (без условия)';
+ function targetChanged(){if(target.value===psiphon){network.value='tcp';network.disabled=true}else network.disabled=false}
+ target.onchange=targetChanged;targetChanged();
  const ports=field(grid,'Порты назначения',old.port||'');ports.placeholder='443,8000-8100';
  function lines(title,value,placeholder){
  const wrap=create('label',undefined,'field'),input=create('textarea',undefined,'routing-input');
@@ -824,7 +826,7 @@ async function routingPage(){
  }
  const domains=lines('Домены (по одному на строку)',old.domain,'example.com\nfull:example.org');
  const ips=lines('IP / CIDR (по одному на строку)',old.ip,'192.0.2.0/24\n2001:db8::/32');
- form.append(create('p','Обычный домен включает его поддомены. Для точного имени используйте full:, для подстроки keyword:. Доменные правила работают только если Xray знает имя назначения.','small muted'));
+ form.append(create('p','Обычный домен включает его поддомены. Для точного имени используйте full:, для подстроки keyword:. Доменные правила работают только если Xray знает имя назначения. Psiphon — только TCP; UDP обрабатывается следующими правилами. GeoSite/GeoIP требуют соответствующих файлов ядра.','small muted'));
  const picker=create('fieldset'),checks=create('div',undefined,'subscription-checks'),selected=[];
  picker.append(create('legend','Входящие подключения'),create('p','Ничего не выбрано — все inbound.','small muted'));
  const available=[...new Set([...(data.inbounds||[]),...(old.inboundTag||[])])];
