@@ -688,23 +688,15 @@ def integration_status():
     if p.is_file():
         entry=result['psiphon']
         entry['configured']=True
-        data={}
-        for line in p.read_text().splitlines():
-            match=re.fullmatch(r'(BIND|SOCKS_PORT|EGRESS_REGION|VERSION)=([A-Za-z0-9.:_-]*)',line)
-            if match: data[match[1]]=match[2]
-        entry['version']=data.get('VERSION','')
-        entry['region']=data.get('EGRESS_REGION','')
         state=run('systemctl','is-active','vps-psiphon',timeout=5)
         entry['state']=state['message'].split('\n')[0]
         try:
-            addr=ipaddress.ip_address(data.get('BIND',''))
-            port=int(data.get('SOCKS_PORT',''))
-            # Reject wildcard and public listeners; accept only loopback or RFC1918/ULA.
-            private=addr.is_loopback or (addr.version==4 and any(addr in ipaddress.ip_network(n) for n in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16'))) or (addr.version==6 and addr in ipaddress.ip_network('fc00::/7'))
-            if not private or not 1<=port<=65535: raise ValueError()
-            entry['outbound']={'tag':'psiphon','protocol':'socks','settings':{'servers':[{'address':str(addr),'port':port}]}}
-        except ValueError:
-            entry['error']='SOCKS-адрес отсутствует или не является приватным.'
+            fields=provision.psiphon_fields(p)
+            entry.update(version=fields.get('VERSION',''),region=fields.get('EGRESS_REGION',''),
+                         mode=fields.get('MODE','legacy'),outbound=provision.psiphon_outbound(fields))
+        except (ValueError,OSError) as error:
+            entry['error']=str(error)
+    result['psiphon']['targetVersion']=provision.PSIPHON_VERSION
     managed=provision.managed_web_status()
     if managed:
         result['telemtWeb']=managed
@@ -817,7 +809,7 @@ def dispatch(request):
     if action == 'status': return status()
     if action in ('vpn_read','vpn_action'): return vpn_action(request)
     if action == 'integrations': return integration_status()
-    if action == 'integrations_start': return provision.start()
+    if action == 'integrations_start': return provision.start(request.get('psiphonMode'))
     if action in ('egress_read','egress_apply'): return egress_action(request)
     if action in ('workspace_read','workspace_validate','workspace_apply'): return workspace_action(request)
     if action in ('routing_read','routing_validate','routing_apply'): return routing_action(request)

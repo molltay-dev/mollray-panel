@@ -382,6 +382,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         action = paths.get(suffix[4:])
         if not action: return self.jsend(404, {'ok': False, 'error': 'Операция не найдена.'})
         payload = {'action': action}
+        if action == 'integrations_start' and 'psiphonMode' in request:
+            if request['psiphonMode'] not in ('auto','packet','socks'):
+                return self.jsend(400,{'ok':False,'error':'Неизвестный режим Psiphon.'})
+            payload['psiphonMode']=request['psiphonMode']
         if action in ('workspace_validate','workspace_apply'):
             for key in ('revision','section','items'):
                 if key in request: payload[key]=request[key]

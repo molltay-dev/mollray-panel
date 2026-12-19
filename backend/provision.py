@@ -17,6 +17,7 @@ from pathlib import Path
 import platform
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -28,6 +29,7 @@ import urllib.parse
 import urllib.request
 
 import deploy
+import egress
 import subscriptions
 
 ROOT=Path('/var/lib/mollray-integrations')
@@ -42,8 +44,11 @@ TELEMT_ASSETS={
     'x86_64':('telemt-x86_64-linux-gnu.tar.gz','0570762ddcd79530d666b09e955b955bb52c9e134cc8b8ed1a0f50ad28d58a0e'),
     'aarch64':('telemt-aarch64-linux-gnu.tar.gz','f0d3d06d029f2b21dc66a44069bcc7bd20d32fcb34b5867c5250cee647785de6'),
 }
-PSIPHON_REF='135945ce4cbd45a4e5769082f9cc11fb9d9a25ff'
-PSIPHON_BLOB='6a1360cefba609e1fc7a23135812e7c41013a8f8'
+PSIPHON_VERSION='2.2'
+PSIPHON_REF='a7e1c2311cb2bce13e282380951db6d44e838bf5'
+PSIPHON_SHA256='0c32a7d853c62ff530ed4ff0f4b1761cfa835cdbff21b85ca8706b6c724e9907'
+PSIPHON_MODES=('auto','packet','socks')
+XRAY_CONFIG=Path('/usr/local/etc/xray/config.json')
 
 class ProvisionError(ValueError):
     pass
@@ -96,11 +101,15 @@ def job_status():
                 item.update(state='interrupted',message='Задача прервана; повторите установку.')
     return {'active':running,'components':data}
 
-def start():
+def start(psiphon_mode=None):
+    if psiphon_mode is not None and psiphon_mode not in PSIPHON_MODES:
+        raise ProvisionError('Неизвестный режим Psiphon.')
     if active(JOB): return {'ok':True,'message':'Установка компонентов уже выполняется.'}
+    args=['--psiphon',psiphon_mode] if psiphon_mode else []
     command('systemd-run','--unit=mollray-integrations','--collect','--no-block',
             '--property=Type=exec','--property=RuntimeMaxSec=1800',
-            '/usr/bin/python3','/opt/mollray/provision.py',timeout=10)
+            '/usr/bin/python3','/opt/mollray/provision.py',*args,timeout=10)
+    if psiphon_mode: return {'ok':True,'message':'Запущена проверка и установка Psiphon.'}
     return {'ok':True,'message':'Установка WEB и Psiphon запущена. Статус доступен в панели.'}
 
 def download(url,path,limit):
@@ -353,8 +362,33 @@ WantedBy=multi-user.target
         raise
     return 'WEB: authenticated recovery через backend и HTTPS работает. Передача Telegram требует клиентской проверки.'
 
-def psiphon_endpoint():
-    fields=dict(line.split('=',1) for line in PSIPHON_ENV.read_text().splitlines() if re.fullmatch(r'(BIND|SOCKS_PORT|PUBLISH_HTTP)=[A-Za-z0-9.:_-]+',line))
+def psiphon_fields(path):
+    """Read only the first instance's public settings. Never source the env file."""
+    fields={}
+    for line in path.read_text().splitlines():
+        key,sep,value=line.partition('=')
+        if not sep or key not in ('VERSION','MODE','INSTANCE','BIND','SOCKS_PORT','HTTP_PORT','PUBLISH_HTTP','EGRESS_REGION','TUN_DEV','TUN_ADDR'):
+            continue
+        if key in fields or not re.fullmatch(r'[A-Za-z0-9.:_-]*',value):
+            raise ProvisionError('Некорректный параметр Psiphon '+key+'.')
+        fields[key]=value
+    if fields.get('INSTANCE','1')!='1':
+        raise ProvisionError('Панель управляет только первым экземпляром Psiphon.')
+    version=fields.get('VERSION','')
+    if version and not re.fullmatch(r'\d{1,3}\.\d{1,3}(?:\.\d{1,3})?',version):
+        raise ProvisionError('Неизвестный формат версии Psiphon.')
+    mode=fields.get('MODE')
+    if mode is not None and mode not in ('packet','socks'):
+        raise ProvisionError('Неизвестный режим Psiphon.')
+    if mode and not version: raise ProvisionError('Отсутствует версия Psiphon.')
+    if version and (int(version.split('.')[0])>=2)!=bool(mode):
+        raise ProvisionError('Версия и режим Psiphon не согласованы.')
+    if mode=='packet' and (fields.get('TUN_DEV')!='vps-psiphon' or fields.get('TUN_ADDR')!='10.9.1.2'):
+        raise ProvisionError('Неверные параметры интерфейса vps-psiphon.')
+    return fields
+
+def psiphon_endpoint(fields=None):
+    if fields is None: fields=psiphon_fields(PSIPHON_ENV)
     try:
         addr=ipaddress.ip_address(fields.get('BIND',''))
         private=addr.is_loopback or (addr.version==4 and any(addr in ipaddress.ip_network(n) for n in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16'))) or (addr.version==6 and addr in ipaddress.ip_network('fc00::/7'))
@@ -364,75 +398,129 @@ def psiphon_endpoint():
         raise ProvisionError('Psiphon не имеет безопасного приватного SOCKS-адреса.') from error
     return str(addr),port
 
-def psiphon_probe(address,port):
-    """Real HTTPS transfer over SOCKS, with remote DNS and no environment bypass."""
-    host='['+address+']' if ':' in address else address
-    try:
-        command('curl','-fsS','--noproxy','','--proxy','socks5h://'+host+':'+str(port),
-                '--connect-timeout','8','--max-time','15','-o','/dev/null',
-                'https://example.com/',timeout=18)
-    except (OSError,ValueError,subprocess.SubprocessError) as error:
-        raise ProvisionError('SOCKS Psiphon не передал HTTPS-трафик. См. journalctl -u vps-psiphon.') from error
+def psiphon_outbound(fields):
+    if fields.get('MODE')=='packet':
+        return egress.packet_outbound(tuple(map(int,fields['VERSION'].split('.')[:2]))>=(2,2))
+    addr,port=psiphon_endpoint(fields)
+    return {'tag':'psiphon','protocol':'socks','settings':{'servers':[{'address':addr,'port':port}]}}
 
-def wait_psiphon():
-    address,port=psiphon_endpoint()
+def psiphon_probe(address=None,port=None):
+    """Force the actual tunnel. A missing interface or proxy must fail the probe."""
+    if address is None:
+        args=['-4','--proxy','','--interface','if!vps-psiphon']
+    else:
+        host='['+address+']' if ':' in address else address
+        args=['--noproxy','','--proxy','socks5h://'+host+':'+str(port)]
+    try:
+        command('curl','-q','-fsS',*args,'--connect-timeout','8','--max-time','15',
+                '-o','/dev/null','https://example.com/',timeout=18)
+    except (OSError,ValueError,subprocess.SubprocessError) as error:
+        raise ProvisionError('Psiphon не передал HTTPS-трафик. См. journalctl -u vps-psiphon.') from error
+
+def wait_psiphon(mode='socks'):
+    args=() if mode=='packet' else psiphon_endpoint()
     for _ in range(5):
         if active('vps-psiphon'):
             try:
-                psiphon_probe(address,port)
+                psiphon_probe(*args)
                 return
             except ProvisionError: pass
         time.sleep(3)
-    raise ProvisionError('Psiphon не прошёл сквозную SOCKS/HTTPS проверку. См. journalctl -u vps-psiphon.')
+    raise ProvisionError('Psiphon не прошёл проверку HTTPS через '+mode+'. См. journalctl -u vps-psiphon.')
 
 def download_psiphon_installer(tmp):
     script=tmp/'psiphon_install.sh'
     download('https://raw.githubusercontent.com/Chara-Freedom/vps-psiphon/'+PSIPHON_REF+'/psiphon_install.sh',script,2_000_000)
-    data=script.read_bytes()
-    blob=hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
-    if blob!=PSIPHON_BLOB: raise ProvisionError('Идентификатор upstream installer не совпадает.')
+    if hashlib.sha256(script.read_bytes()).hexdigest()!=PSIPHON_SHA256:
+        raise ProvisionError('SHA256 установщика Psiphon не совпадает.')
     return script
 
-def install_psiphon():
-    phase('psiphon','Проверка текущей установки и SOCKS.')
+def legacy_psiphon_mode(fields,requested):
+    """1.x can expose both paths. Do not remove a path referenced by Xray."""
+    addr,port=psiphon_endpoint(fields)
+    used=set()
+    if XRAY_CONFIG.exists():
+        config=json.loads(XRAY_CONFIG.read_text())
+        if not isinstance(config,dict) or not isinstance(config.get('outbounds',[]),list):
+            raise ProvisionError('Не удалось проверить маршруты Xray.')
+        for out in config.get('outbounds',[]):
+            sockopt=(out.get('streamSettings') or {}).get('sockopt') or {}
+            if out.get('sendThrough')=='10.9.1.2' or sockopt.get('interface')=='vps-psiphon':
+                used.add('packet')
+            if out.get('protocol') in ('socks','http'):
+                expected=str(port)
+                if out['protocol']=='http':
+                    if fields.get('PUBLISH_HTTP')=='0': continue
+                    expected=fields.get('HTTP_PORT','8080')
+                settings=out.get('settings') or {}
+                for row in settings.get('servers') or [settings]:
+                    if row.get('address') in (addr,'localhost') and str(row.get('port'))==expected:
+                        used.add('socks')
+    if len(used)>1 or (used and requested!='auto' and requested not in used):
+        raise ProvisionError('Миграция отключит действующий маршрут Xray. Проверьте маршруты Psiphon перед сменой режима.')
+    if requested!='auto': return requested
+    if used: return used.pop()
+    raise ProvisionError('В Psiphon 1.x режим не указан. Выберите TUN или SOCKS5 на вкладке Psiphon и нажмите «Обновить Psiphon».')
+
+def packet_available():
+    kernel=re.match(r'(\d+)\.(\d+)',platform.release())
+    if not kernel or tuple(map(int,kernel.groups()))<(5,7): return False
+    tun=Path('/dev/net/tun')
+    if not tun.exists() and shutil.which('modprobe'):
+        subprocess.run(['modprobe','tun'],check=False,timeout=10)
+    return tun.is_char_device()
+
+def install_psiphon(requested='auto'):
+    if requested not in PSIPHON_MODES: raise ProvisionError('Неизвестный режим Psiphon.')
+    phase('psiphon','Проверка установленной версии и режима Psiphon.')
     existing=PSIPHON_ENV.exists()
     if existing:
-        address,port=psiphon_endpoint()
-        if active('vps-psiphon'):
-            try:
-                psiphon_probe(address,port)
-                return 'Psiphon уже работает: HTTPS через SOCKS проверен.'
-            except ProvisionError: pass
-    phase('psiphon','Проверка TUN и Docker.')
-    if not Path('/dev/net/tun').exists():
-        subprocess.run(['modprobe','tun'],check=False,timeout=10)
-    if not Path('/dev/net/tun').is_char_device(): raise ProvisionError('На VPS недоступен /dev/net/tun.')
-    import shutil
+        fields=psiphon_fields(PSIPHON_ENV)
+        version=fields.get('VERSION','')
+        mode=fields.get('MODE','socks')
+        endpoint=() if mode=='packet' else psiphon_endpoint(fields)
+        if 'MODE' in fields and requested not in ('auto',mode):
+            raise ProvisionError('Обновление Psiphon 2.x сохраняет текущий режим.')
+        current=tuple(map(int,version.split('.'))) if version else ()
+        target=tuple(map(int,PSIPHON_VERSION.split('.')))
+        if not current or current>=target:
+            if active('vps-psiphon'):
+                try:
+                    psiphon_probe(*endpoint)
+                    return 'Psiphon '+version+' работает. HTTPS через '+mode+' проверен.'
+                except ProvisionError: pass
+            if not current or current>target:
+                raise ProvisionError('Версия Psiphon неизвестна или новее встроенной. Автоматическая переустановка отключена.')
+        args=['--update']
+        if 'MODE' not in fields:
+            mode=legacy_psiphon_mode(fields,requested)
+            args.append('--'+mode)
+    else:
+        mode=requested
+        if mode=='auto': mode='packet' if packet_available() else 'socks'
+        args=['--'+mode,'--bulk-test-mb','0']
+        if mode=='socks':
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1',0))
+                args+=['--bind-loopback','--no-http','--socks-port',str(sock.getsockname()[1])]
+    if mode=='packet' and (existing or requested!='auto') and not packet_available():
+        raise ProvisionError('Режим TUN требует /dev/net/tun и Linux 5.7 или новее.')
+    phase('psiphon','Проверка Docker для Psiphon '+PSIPHON_VERSION+' · '+mode+'.')
     if not shutil.which('docker'):
         command('apt-get','update',timeout=300)
         command('apt-get','install','-y','--no-install-recommends','docker.io',timeout=600)
     command('systemctl','enable','--now','docker',timeout=60)
-    if existing:
-        # Retry an interrupted installation using the upstream repair mode, which
-        # preserves stored settings; do not overwrite existing configuration.
-        try:
-            command('systemctl','enable','--now','vps-psiphon',timeout=60)
-            wait_psiphon()
-            return 'Psiphon запущен, HTTPS через SOCKS проверен.'
-        except (OSError,ValueError,subprocess.SubprocessError): pass
     with tempfile.TemporaryDirectory() as tmp:
-        phase('psiphon','Установка или восстановление Psiphon.')
+        phase('psiphon','Установка Psiphon '+PSIPHON_VERSION+' · '+mode+'.')
         script=download_psiphon_installer(Path(tmp))
-        args=['--update'] if existing else ['--bind-loopback','--no-http','--bulk-test-mb','0']
-        if not existing:
-            # 1080 is frequently already occupied by an Xray inbound. Allocate
-            # one free loopback port and persist it through upstream settings.
-            with socket.socket() as sock:
-                sock.bind(('127.0.0.1',0))
-                args+=['--socks-port',str(sock.getsockname()[1])]
         command('/bin/bash',str(script),*args,timeout=600)
-    wait_psiphon()
-    return 'Psiphon установлен, HTTPS через SOCKS проверен; маршруты Xray не изменены.'
+    installed=psiphon_fields(PSIPHON_ENV)
+    if installed.get('VERSION')!=PSIPHON_VERSION or installed.get('MODE')!=mode:
+        raise ProvisionError('Проверка версии и режима Psiphon после установки не прошла.')
+    phase('psiphon','Проверка HTTPS через '+mode+'.')
+    wait_psiphon(mode)
+    return 'Psiphon '+PSIPHON_VERSION+' установлен. HTTPS через '+mode+' проверен. Маршруты Xray сохранены.'
+
 
 def managed_web_status():
     if not WEB_CONFIG.exists(): return None
@@ -442,20 +530,21 @@ def managed_web_status():
             'listeners':[{'ip':'127.0.0.1','port':port}],
             'vhosts':[{'host':domain,'path':path,'links':[{'user':'mollray','url':'tg://webproxy?'+urllib.parse.urlencode({'server':domain+'/'+path,'secret':token})}]}]}
 
-def main():
+def main(psiphon_mode=None):
     with open('/run/lock/mollray-update.lock','a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         global REPORT_PROGRESS
         REPORT_PROGRESS=True
-        try: install_components()
+        try: install_components(psiphon_mode)
         finally: REPORT_PROGRESS=False
 
-def install_components():
+def install_components(psiphon_mode=None):
     ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
     os.chmod(ROOT,0o700)
-    for name in ('web','psiphon'):
+    jobs=[('psiphon',lambda:install_psiphon(psiphon_mode))] if psiphon_mode else [('web',install_web),('psiphon',install_psiphon)]
+    for name,_ in jobs:
         set_status(name,'queued','Ожидает проверки.')
-    for name,fn in [('web',install_web),('psiphon',install_psiphon)]:
+    for name,fn in jobs:
         set_status(name,'running','Установка и проверка компонента.')
         try: set_status(name,'success',fn())
         except (OSError,ValueError,KeyError,TypeError,tarfile.TarError,subprocess.SubprocessError) as error:
@@ -465,5 +554,6 @@ def install_components():
 if __name__=='__main__':
     if os.geteuid()!=0: raise SystemExit('root required')
     if sys.argv[1:]==['--start']: start()
+    elif len(sys.argv)==3 and sys.argv[1]=='--psiphon' and sys.argv[2] in PSIPHON_MODES: main(sys.argv[2])
     elif not sys.argv[1:]: main()
     else: raise SystemExit('unknown argument')

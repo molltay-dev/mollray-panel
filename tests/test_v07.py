@@ -149,7 +149,7 @@ class ProvisionTests(unittest.TestCase):
         with patch.object(provision,'command') as cmd:
             provision.psiphon_probe('127.0.0.1',29080)
             self.assertIn('socks5h://127.0.0.1:29080',cmd.call_args.args)
-            self.assertEqual(cmd.call_args.args[1:4],('-fsS','--noproxy',''))
+            self.assertEqual(cmd.call_args.args[1:5],('-q','-fsS','--noproxy',''))
         with patch.object(provision,'command',side_effect=provision.ProvisionError('curl failed')):
             with self.assertRaises(provision.ProvisionError):provision.psiphon_probe('127.0.0.1',29080)
 
@@ -300,3 +300,131 @@ class SplitRoutingTests(unittest.TestCase):
                 agent.routing_action(dict(body,action='routing_apply'))
                 self.assertEqual(validate.call_args.args[0],save.call_args.args[0])
                 self.assertEqual(save.call_args.args[1],info['revision'])
+
+
+class PsiphonV2Tests(unittest.TestCase):
+    legacy='VERSION=1.9\nINSTANCE=1\nBIND=127.0.0.1\nSOCKS_PORT=31080\nPUBLISH_HTTP=0\n'
+    socks='VERSION=2.2\nMODE=socks\nBIND=127.0.0.1\nSOCKS_PORT=31080\n'
+    packet='VERSION=2.2\nMODE=packet\nTUN_DEV=vps-psiphon\nTUN_ADDR=10.9.1.2\nEGRESS_REGION=DE\n'
+
+    def setUp(self):
+        from contextlib import ExitStack
+        self.stack=ExitStack()
+        self.addCleanup(self.stack.close)
+        root=Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.env=root/'psiphon'
+        self.config=root/'config.json'
+        self.stack.enter_context(patch.object(provision,'PSIPHON_ENV',self.env))
+        self.stack.enter_context(patch.object(provision,'XRAY_CONFIG',self.config))
+
+    def test_packet_status_is_not_a_socks_proxy(self):
+        agent=load('backend/agent.py','mollray_psiphon_v2_test')
+        self.env.write_text(self.packet+'SENSITIVE=not-public\n')
+        with patch.object(agent,'PSIPHON_ENV',self.env),patch.object(agent,'TELEMT_CONFIG',self.config), \
+                patch.object(agent,'run',return_value={'message':'active'}),patch.object(provision,'job_status',return_value={}), \
+                patch.object(provision,'managed_web_status',return_value=None):
+            data=agent.integration_status()['psiphon']
+            self.assertEqual(data['mode'],'packet')
+            self.assertEqual(data['region'],'DE')
+            self.assertNotIn('not-public',json.dumps(data))
+            self.assertEqual(data['outbound']['streamSettings']['sockopt'],{'interface':'vps-psiphon','domainStrategy':'ForceIPv4v6'})
+            self.assertNotIn('sendThrough',data['outbound'])
+            for bad in [self.packet.replace('vps-psiphon','eth0'),self.packet+'MODE=socks\n',self.packet.replace('packet','other')]:
+                self.env.write_text(bad)
+                self.assertIsNone(agent.integration_status()['psiphon']['outbound'])
+
+    def test_packet_probe_forces_interface_and_disables_proxy(self):
+        with patch.object(provision,'command') as cmd:
+            provision.psiphon_probe()
+            args=cmd.call_args.args
+            self.assertEqual(args[args.index('--interface')+1],'if!vps-psiphon')
+            self.assertEqual(args[args.index('--proxy')+1],'')
+            self.assertEqual(args[1],'-q')
+
+    def test_packet_inbound_and_split_keep_manual_rules_and_refresh_stale_outbound(self):
+        packet={**PS,'outbound':egress.packet_outbound()}
+        request={'psiphonTags':['b']}
+        old=egress.apply(config(),request,PS)
+        new=egress.apply(old,request,packet)
+        self.assertEqual(old['routing'],new['routing'])
+        self.assertEqual(egress.apply(new,request,packet),new)
+        self.assertEqual(new['routing']['rules'][-1]['outboundTag'],egress.BLOCK_TAG)
+        self.assertEqual(egress.apply(new,request,PS),old)
+        rules={'rules':[{'outboundTag':egress.PSIPHON_TAG,'domain':['example.com']}]}
+        split=egress.routing_apply(old,rules,packet)
+        out=[o for o in split['outbounds'] if o.get('tag')==egress.PSIPHON_TAG]
+        self.assertEqual(out,[egress.packet_outbound(tag=egress.PSIPHON_TAG)])
+        self.assertEqual(egress.routing_read(config(),packet)['targets'][-1]['protocol'],'freedom')
+        out[0]['streamSettings']['sockopt']['interface']='eth0'
+        with self.assertRaises(ValueError): egress.apply(split,request,PS)
+        with self.assertRaises(ValueError): egress.routing_apply(split,rules,PS)
+
+    def simulate(self,initial,expected,choice='auto',tun=True):
+        if initial: self.env.write_text(initial)
+        else: self.env.unlink(missing_ok=True)
+        args=[]
+        def execute(*argv,**kwargs):
+            if argv[0]!='/bin/bash': return
+            args.extend(argv[2:])
+            self.env.write_text(self.packet if expected=='packet' else self.socks)
+        with patch.object(provision,'command',side_effect=execute),patch.object(provision,'active',return_value=True), \
+                patch.object(provision,'packet_available',return_value=tun),patch.object(provision.shutil,'which',return_value='/usr/bin/docker'), \
+                patch.object(provision,'download_psiphon_installer',return_value='pinned.sh'),patch.object(provision,'wait_psiphon') as wait:
+            provision.install_psiphon(choice)
+            wait.assert_called_once_with(expected)
+        return args
+
+    def test_clean_install_arguments_never_mix_the_two_modes(self):
+        self.assertEqual(self.simulate(None,'packet'),['--packet','--bulk-test-mb','0'])
+        args=self.simulate(None,'socks',tun=False)
+        self.assertEqual(args[:-1],['--socks','--bulk-test-mb','0','--bind-loopback','--no-http','--socks-port'])
+        self.assertGreater(int(args[-1]),1023)
+        with self.assertRaises(provision.ProvisionError): self.simulate(None,'packet','packet',tun=False)
+
+    def test_existing_v2_update_preserves_path_no_extra_flags(self):
+        self.assertEqual(self.simulate(self.packet.replace('2.2','2.1'),'packet'),['--update'])
+        self.assertEqual(self.simulate(self.socks.replace('2.2','2.0'),'socks',tun=False),['--update'])
+        with self.assertRaises(provision.ProvisionError): self.simulate(self.socks,'packet','packet')
+        self.env.write_text(self.packet.replace('2.2','2.3'))
+        with patch.object(provision,'active',return_value=False),patch.object(provision,'command') as cmd:
+            with self.assertRaises(provision.ProvisionError): provision.install_psiphon()
+            cmd.assert_not_called()
+
+    def test_upgrade_v1_requires_one_path_and_preserves_xray(self):
+        with self.assertRaises(provision.ProvisionError): self.simulate(self.legacy,'socks')
+        self.assertEqual(self.simulate(self.legacy,'packet','packet'),['--update','--packet'])
+        socks={'protocol':'socks','settings':{'servers':[{'address':'127.0.0.1','port':31080}]}}
+        tun=egress.packet_outbound(False)
+        for out,expected in [([socks],'socks'),([tun],'packet'),([socks,tun],None)]:
+            config=json.dumps({'outbounds':out})
+            self.config.write_text(config)
+            if expected:
+                self.assertEqual(self.simulate(self.legacy,expected),['--update','--'+expected])
+            with self.assertRaises(provision.ProvisionError):
+                self.simulate(self.legacy,'packet','socks' if expected=='packet' else 'packet')
+            self.assertEqual(self.config.read_text(),config)
+
+    def test_integrations_action_allowlist_and_separate_job(self):
+        with patch.object(provision,'active',return_value=False),patch.object(provision,'command') as command:
+            with self.assertRaises(provision.ProvisionError): provision.start('--update')
+            command.assert_not_called()
+            provision.start('packet')
+            self.assertEqual(command.call_args.args[-2:],('--psiphon','packet'))
+        root=self.env.parent
+        with patch.object(provision,'ROOT',root),patch.object(provision,'STATUS',root/'status.json'), \
+                patch.object(provision,'install_web') as web,patch.object(provision,'install_psiphon',return_value='ok') as ps:
+            provision.install_components('socks')
+            web.assert_not_called()
+            ps.assert_called_once_with('socks')
+
+    def test_corrupted_installer_rejected(self):
+        with patch.object(provision,'download',side_effect=lambda url,path,limit:path.write_bytes(b'wrong')):
+            with self.assertRaises(provision.ProvisionError):
+                provision.download_psiphon_installer(self.env.parent)
+
+    def test_pinned_installer_sha_and_shell_syntax(self):
+        import os,subprocess
+        if not os.environ.get('GITHUB_ACTIONS'): self.skipTest('Network integration on GitHub Actions only')
+        script=provision.download_psiphon_installer(self.env.parent)
+        subprocess.run(['bash','-n',str(script)],check=True,timeout=10)
+        self.assertIn('VERSION='+provision.PSIPHON_VERSION+'\n',script.read_text())
