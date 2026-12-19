@@ -102,7 +102,9 @@ def install_state(kind):
         result.update(state='failed',message='Задача прервана.')
     if kind=='amneziawg':
         try: result['log']=AWG_INSTALL_LOG.read_text(errors='replace')
-        except OSError: pass
+        except OSError:
+            if result.get('state')=='failed' and result.get('temporaryLog'):
+                result['message']='Установка не удалась. Чтобы получить новый журнал, повторите установку.'
     return result
 
 def start_install(kind):
@@ -167,7 +169,7 @@ def install(kind):
             progress(message)
             detail=awg_diagnostics(error)
             if detail: progress(detail)
-            result={'state':'failed','message':'Ошибка установки. См. журнал ниже.'}
+            result={'state':'failed','message':'Ошибка установки. См. журнал ниже.','temporaryLog':True}
         else:
             result={'state':'failed','message':str(error)[:200]+'; см. journalctl -u mollray-vpn-install-'+kind+'.service'}
     else: progress(result['message'])

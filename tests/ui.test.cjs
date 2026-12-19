@@ -559,7 +559,9 @@ test('AmneziaWG polls the installer and copies the failed build log as text',asy
  await poll();
  assert.ok(button('Установить движок'));
  assert.equal(d.querySelector('.awg-install-log img'),null);
- button('Копировать журнал').click();assert.equal(copied,state.install.log);
+ button('Копировать журнал').click();
+ await waitFor(()=>d.getElementById('alert').textContent==='Журнал скопирован.');
+ assert.equal(copied,state.install.log);
  }finally{dom.window.close()}
 });
 
