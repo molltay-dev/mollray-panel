@@ -103,3 +103,5 @@ body.login-page{display:flex;flex-direction:column;min-height:100vh;min-height:1
 .vpn-engine fieldset{margin-top:12px}
 .vpn-engine .box{margin:10px 0}
 @media(max-width:760px){.routing-tabs button{flex:1 1 40%;min-height:40px}.routing-table,.routing-table tbody,.vpn-client-table,.vpn-client-table tbody{display:block;width:100%;min-width:0}.routing-table tr,.vpn-client-table tr{display:block;border:1px solid var(--line);margin:8px 0}.routing-table tr:has(th),.vpn-client-table tr:has(th){display:none}.routing-table td,.vpn-client-table td{display:block;min-width:0!important;max-width:none!important;border:0;border-bottom:1px solid #eee;padding:8px 10px}.routing-actions button,.vpn-client-table button{min-height:36px}.routing-table .routing-rule-heading{border-bottom:1px solid var(--line)}}
+.awg-install-log{max-height:20rem;max-width:100%;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:10px;border:1px solid var(--line);font:13px/1.5 monospace;user-select:text}
+.trust-qr{width:min(100%,360px);height:auto;background:white}
