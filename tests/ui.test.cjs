@@ -583,3 +583,32 @@ test('TrustTunnel client can export tt://, render local QR and switch to TOML',a
  assert.equal(d.querySelector('textarea').value,'server');
  }finally{dom.window.close()}
 });
+
+test('Psiphon v1 migration submits an explicit mode without touching WEB or routing',async()=>{
+ const data={ok:true,revision:'r',inbounds:['test'],psiphonTags:['test'],psiphon:{configured:true,version:'1.9',mode:'legacy',targetVersion:'2.2',outbound:{settings:{servers:[{address:'127.0.0.1',port:31080}]}}}};
+ const {dom,d,button,field,change,calls}=await setup(config,{'api/egress':data},'Psiphon');
+ try{
+ await waitFor(()=>button('Обновить Psiphon'));
+ assert.equal(field('Режим Psiphon').value,'socks');
+ change(field('Режим Psiphon'),'packet');
+ button('Обновить Psiphon').click();
+ const call=await waitFor(()=>calls.find(c=>c.url==='api/integrations/start'));
+ assert.deepEqual(JSON.parse(call.options.body),{psiphonMode:'packet'});
+ await waitFor(()=>d.querySelector('#alert').textContent==='Готово');
+ assert.equal(calls.some(c=>c.url==='api/egress/apply'),false);
+ }finally{dom.window.close()}
+});
+
+test('Psiphon 2.2 packet interface renders without a SOCKS listener and preserves selected inbounds',async()=>{
+ const data={ok:true,revision:'r',inbounds:['test'],psiphonTags:['test'],psiphon:{configured:true,state:'active',version:'2.2',targetVersion:'2.2',mode:'packet',region:'DE',outbound:{protocol:'freedom',streamSettings:{sockopt:{interface:'vps-psiphon',domainStrategy:'ForceIPv4v6'}}}}};
+ const {dom,d,button,field,calls}=await setup(config,{'api/egress':data},'Psiphon');
+ try{
+ await waitFor(()=>button('Сохранить Psiphon'));
+ assert.match(d.querySelector('#view').textContent,/vps-psiphon · IPv4 \/ IPv6/);
+ assert.equal(field('Режим Psiphon'),undefined);
+ button('Сохранить Psiphon').click();
+ const call=await waitFor(()=>calls.find(c=>c.url==='api/egress/apply'));
+ assert.deepEqual(JSON.parse(call.options.body).psiphonTags,['test']);
+ await waitFor(()=>d.querySelector('#alert').textContent==='Готово'&&button('Сохранить Psiphon'));
+ }finally{dom.window.close()}
+});

@@ -10,6 +10,20 @@ PSIPHON_TAG=PREFIX+'psiphon'
 BLOCK_TAG=PREFIX+'udp-block'
 RULES={PREFIX+'dns-rule',PREFIX+'psiphon-rule',PREFIX+'udp-rule'}
 
+def packet_outbound(dual_stack=True,tag='psiphon'):
+    if not dual_stack:
+        return {'tag':tag,'protocol':'freedom','sendThrough':'10.9.1.2','settings':{'domainStrategy':'ForceIPv4'}}
+    return {'tag':tag,'protocol':'freedom','streamSettings':{
+        'sockopt':{'interface':'vps-psiphon','domainStrategy':'ForceIPv4v6'}}}
+
+def check_psiphon_tag(out):
+    rows=[o for o in out if o.get('tag')==PSIPHON_TAG]
+    if not rows: return
+    if len(rows)>1 or out[0].get('tag')==PSIPHON_TAG or (
+            rows[0].get('protocol')!='socks' and rows[0] not in
+            (packet_outbound(True,PSIPHON_TAG),packet_outbound(False,PSIPHON_TAG))):
+        raise ValueError('Конфликт зарезервированного тега Psiphon.')
+
 def tags(config):
     names=[i.get('tag') for i in config.get('inbounds',[]) if isinstance(i,dict)]
     return [n for n in names if isinstance(n,str) and n and names.count(n)==1]
@@ -70,9 +84,10 @@ def apply(config,request,psiphon):
     if not original: original=[{'tag':'direct','protocol':'freedom'}]
     if original[0].get('tag') in (DNS_TAG,PSIPHON_TAG,BLOCK_TAG):
         raise ValueError('Управляемый outbound не должен быть маршрутом по умолчанию.')
-    managed={DNS_TAG:'dns',PSIPHON_TAG:'socks',BLOCK_TAG:'blackhole'}
+    check_psiphon_tag(original)
+    managed={DNS_TAG:'dns',PSIPHON_TAG:None,BLOCK_TAG:'blackhole'}
     for o in original:
-        if o.get('tag') in managed and o.get('protocol')!=managed[o['tag']]:
+        if managed.get(o.get('tag')) and o.get('protocol')!=managed[o['tag']]:
             raise ValueError('Конфликт зарезервированного тега outbound.')
     old_rules=routing.get('rules',[])
     rules=[r for r in old_rules if r.get('ruleTag') not in RULES]
@@ -86,8 +101,8 @@ def apply(config,request,psiphon):
         added.append({'type':'field','ruleTag':PREFIX+'dns-rule','inboundTag':dns_tags,'port':'53','network':'tcp,udp','outboundTag':DNS_TAG})
     split_ps=any(is_split(r) and r.get('outboundTag')==PSIPHON_TAG for r in rules)
     if ps_tags or split_ps:
-        if not psiphon.get('configured') or psiphon.get('state')!='active' or not psiphon.get('outbound'):
-            raise ValueError('Сначала запустите Psiphon с приватным SOCKS.')
+        if not psiphon_ready(psiphon):
+            raise ValueError('Сначала запустите Psiphon в режиме TUN или SOCKS5.')
         proxy=copy.deepcopy(psiphon['outbound'])
         proxy['tag']=PSIPHON_TAG
         out.append(proxy)
@@ -141,8 +156,9 @@ def routing_read(config,psiphon=None):
             for r in rules if not is_split(r) and r.get('ruleTag') not in RULES]
     # Do not expose outbound authentication settings or arbitrary manual rule values.
     targets=routing_targets(config)
-    if not any(t['tag']==PSIPHON_TAG for t in targets) and psiphon_ready(psiphon):
-        targets.append({'tag':PSIPHON_TAG,'protocol':'socks'})
+    if psiphon_ready(psiphon):
+        targets=[t for t in targets if t['tag']!=PSIPHON_TAG]
+        targets.append({'tag':PSIPHON_TAG,'protocol':psiphon['outbound']['protocol']})
     return {'inbounds':tags(config),'targets':targets,'rules':managed,'balancers':balancer_tags(config),
             'manual':custom,'dnsRule':any(r.get('ruleTag')==PREFIX+'dns-rule' for r in rules),
             'psiphonFallback':any(r.get('ruleTag')==PREFIX+'psiphon-rule' for r in rules),
@@ -275,10 +291,13 @@ def routing_apply(config,request,psiphon=None):
     cfg['outbounds']=[o for o in out if o.get('tag') not in SPLIT_OUT]
     for tag,proto in SPLIT_OUT.items():
         if tag in used: cfg['outbounds'].append({'tag':tag,'protocol':proto})
-    if PSIPHON_TAG in used and not any(o.get('tag')==PSIPHON_TAG for o in out):
+    if PSIPHON_TAG in used:
+        check_psiphon_tag(out)
         if not psiphon_ready(psiphon): raise ValueError('Psiphon не запущен.')
         proxy=copy.deepcopy(psiphon['outbound']);proxy['tag']=PSIPHON_TAG
-        cfg['outbounds'].append(proxy)
+        if any(o.get('tag')==PSIPHON_TAG for o in out):
+            cfg['outbounds']=[proxy if o.get('tag')==PSIPHON_TAG else o for o in cfg['outbounds']]
+        else: cfg['outbounds'].append(proxy)
     if 'domainStrategy' in request:
         strategy=request['domainStrategy']
         if strategy not in STRATEGIES: raise ValueError('Некорректная domainStrategy.')

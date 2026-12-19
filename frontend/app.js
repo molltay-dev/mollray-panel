@@ -859,8 +859,19 @@ function provisionStatus(box,data,key,onReady){
  status.append(create('p','Статус обновляется автоматически.','small muted'));
  return
  }
- status.append(button('Установить / восстановить компоненты',async()=>{
- const result=await act(()=>request('integrations/start','POST',{}));
+ let title='Установить / восстановить компоненты',choice;
+ if(key==='psiphon'){
+ const p=data.psiphon||{};
+ title=!p.configured?'Установить Psiphon':p.version===p.targetVersion?'Проверить / восстановить Psiphon':'Обновить Psiphon';
+ if(!p.configured||p.mode==='legacy'){
+ const old=p.mode==='legacy';
+ choice=field(status,'Режим Psiphon',old?'socks':'auto',old?['socks','packet']:['auto','packet','socks']);
+ for(const option of choice.options)option.textContent={auto:'Авто (TUN, при отсутствии поддержки SOCKS5)',packet:'Пакетный (TUN)',socks:'SOCKS5'}[option.value];
+ status.append(create('p',old?'После обновления останется один режим. Сохраните SOCKS5 для прежних подключений mollray. Для TUN проверьте, что другие приложения не используют старый прокси.':'TUN требует Linux 5.7+ и /dev/net/tun. SOCKS5 работает без TUN и слушает только 127.0.0.1.','muted'));
+ }
+ }
+ status.append(button(title,async()=>{
+ const result=await act(()=>request('integrations/start','POST',key==='psiphon'?{psiphonMode:choice?.value||'auto'}:{}));
  if(result&&status.isConnected){draw({active:true,components:{[key]:{state:'queued',message:'Задача запущена.'}}});setTimeout(()=>poll(true),2000)}
  },'primary'));
  }
@@ -906,18 +917,27 @@ async function egressPage(mode='dns'){
  try{
  const data=await request('egress');if(!view.isConnected)return;
  const ps=create('section',undefined,'box'),dns=create('section',undefined,'box'),routesBox=create('section',undefined,'box');
- const p=data.psiphon||{};
- ps.append(create('h2','Psiphon / Chara-Freedom'),create('p',p.state==='active'?'Служба Psiphon активна (проверка службы) ':p.configured?'Psiphon установлен, но не активен':'Psiphon не установлен',p.state==='active'?'pill up':'pill down'));
- provisionStatus(ps,data,'psiphon');
+ function showPsiphon(current){
+ const p=current.psiphon||{};
+ ps.replaceChildren(create('h2','Psiphon / Chara-Freedom'),create('p',p.state==='active'?'Служба Psiphon активна':p.configured?'Psiphon установлен, но не активен':'Psiphon не установлен',p.state==='active'?'pill up':'pill down'));
+ ps.append(create('p','Версия в панели '+(p.targetVersion||'—')+(p.configured?' · Установлена '+(p.version||'—')+' · Регион '+(p.region||'авто'):'')));
  if(p.error)ps.append(create('p',p.error,'notice'));
- if(p.outbound){const server=p.outbound.settings.servers[0];ps.append(create('p','SOCKS: '+server.address+':'+server.port+' · '+(p.region||'auto')+' · '+(p.version||'—')))}
+ const server=p.outbound?.settings?.servers?.[0];
+ if(server)ps.append(create('p','SOCKS5 · '+server.address+':'+server.port));
+ if(p.mode==='packet')ps.append(create('p','Пакетный режим (TUN) · vps-psiphon · '+(p.outbound?.streamSettings?'IPv4 / IPv6':'IPv4')),create('p','После перехода на 2.2 нажмите «Сохранить Psiphon», чтобы обновить привязку Xray к интерфейсу. Доступность IPv6 зависит от сервера выхода.','muted'));
+ provisionStatus(ps,current,'psiphon',async()=>{
+ try{const next=await request('integrations');if(ps.isConnected)showPsiphon(next)}
+ catch(e){if(ps.isConnected)flash(e.message,true)}
+ })
+ }
+ if(mode==='psiphon')showPsiphon(data);
  dns.append(create('h2','DNS Xray'),create('p','Один IP или URL DoH/DoQ/TCP на строку. Системный DNS VPS не меняется. Список DNS глобален для Xray; перехват обычных A/AAAA запросов на порт 53 включается только для отмеченных inbound. Другие типы DNS-запросов отклоняются.','muted'));
  const input=create('textarea',undefined,'editor');input.value=(data.servers||[]).join('\n');input.placeholder='1.1.1.1\nhttps://dns.google/dns-query';input.setAttribute('aria-label','DNS серверы');input.style.minHeight='130px';
  dns.append(input);
  const replace=field(dns,'Изменить глобальный DNS','false',['false','true']);
  replace.options[0].textContent='Нет';replace.options[1].textContent='Да';
  if(data.customDns){input.disabled=true;replace.disabled=true;dns.append(create('p','Расширенный DNS настроен вручную: редактируйте полный JSON.','notice'))}
- routesBox.append(create('h2','Применение к inbound'),create('p','Существующие правила routing сохраняют приоритет. Отметки отражают сохранённую конфигурацию; активность SOCKS не означает, что клиентский трафик проходит через него. DNS-перехват проверяется раньше новых правил Psiphon; TCP направляется через SOCKS, UDP для выбранных Psiphon inbound блокируется, если не совпало прежнее правило.','muted'));
+ routesBox.append(create('h2','Применение к inbound'),create('p','Ручные правила и перехват DNS сохраняют приоритет. Для отмеченных подключений Psiphon панель направляет TCP через выбранный режим и блокирует UDP, если не сработало более раннее правило.','muted'));
  const groups={dns:[],psiphon:[]};
  for(const [key,title,selected] of [['dns','DNS: перехват порта 53',data.dnsTags],['psiphon','Psiphon: исходящий TCP',data.psiphonTags]]){
  if(key!==mode)continue;
@@ -1043,7 +1063,7 @@ async function routingPage(){
  let rows=clone(data.rules||[]),editing=false,dirty=false;
  const direct='mollray-split-direct',block='mollray-split-block',psiphon='mollray-egress-psiphon';
  const targets=new Map([[direct,'Напрямую (Freedom)'],[block,'Блокировать (Blackhole)']]);
- for(const x of data.targets||[])targets.set(x.tag,x.tag===psiphon?'Psiphon (SOCKS)':x.tag+' · '+x.protocol);
+ for(const x of data.targets||[])targets.set(x.tag,x.tag===psiphon?(x.protocol==='freedom'?'Psiphon (TUN)':'Psiphon (SOCKS5)'):x.tag+' · '+x.protocol);
  for(const tag of data.balancers||[])targets.set('balancer:'+tag,'Балансировщик · '+tag);
  const label=t=>targets.get(t)||t+' (недоступен)';
  const ruleTarget=r=>r.balancerTag?'balancer:'+r.balancerTag:r.outboundTag;

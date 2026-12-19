@@ -200,12 +200,13 @@ class XrayCoreMatrixTests(unittest.TestCase):
              'outbounds':[{'tag':'direct','protocol':'freedom'}]}
         proxy={'configured':True,'state':'active','outbound':{'tag':'psiphon','protocol':'socks',
                  'settings':{'servers':[{'address':'127.0.0.1','port':1080}]}}}
-        for servers in [['1.1.1.1'],['https://dns.google/dns-query'],['quic+local://dns.adguard-dns.com']]:
-            with self.subTest(servers=servers):
-                new=egress.apply(cfg,{'servers':servers,'replaceDns':True,'dnsTags':['a'],'psiphonTags':['b']},proxy)
-                path=self.root/'egress.json';path.write_text(json.dumps(new))
-                result=subprocess.run([XRAY,'run','-test','-config',str(path)],capture_output=True,text=True,timeout=15)
-                self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        for outbound in (proxy['outbound'],egress.packet_outbound(False),egress.packet_outbound()):
+            for servers in [['1.1.1.1'],['https://dns.google/dns-query'],['quic+local://dns.adguard-dns.com']]:
+                with self.subTest(servers=servers,outbound=outbound):
+                    new=egress.apply(cfg,{'servers':servers,'replaceDns':True,'dnsTags':['a'],'psiphonTags':['b']},{**proxy,'outbound':outbound})
+                    path=self.root/'egress.json';path.write_text(json.dumps(new))
+                    result=subprocess.run([XRAY,'run','-test','-config',str(path)],capture_output=True,text=True,timeout=15)
+                    self.assertEqual(result.returncode,0,result.stdout+result.stderr)
 
 
     def test_split_routing_real_core_selects_first_rule_and_scopes_inbound(self):
