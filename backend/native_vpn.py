@@ -18,6 +18,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -52,6 +53,8 @@ AWG_TOOLS_TAG='v3.1.20260812'
 AWG_TOOLS_SHA='ee0f0a9aa34ff0a0da4b3433b9512781cfe02843'
 AWG_GO_TAG='v3.1.20260828'
 AWG_GO_SHA='b5928efb6ca19f0153958460c3d141f04abc5c2e'
+AWG_INSTALL_LOG=Path('/run/mollray-amneziawg-install.log')
+UPDATE_LOCK=Path('/run/lock/mollray-update.lock')
 OUTLINE_FILE='outline.json'
 INSTALLABLE=('openvpn','trusttunnel','amneziawg')
 
@@ -96,7 +99,12 @@ def install_state(kind):
     try: result=json.loads(path.read_text())
     except (OSError,ValueError): return {}
     if result.get('state')=='running' and not system_active('mollray-vpn-install-'+kind+'.service'):
-        result={'state':'failed','message':'Задача прервана.'}
+        result.update(state='failed',message='Задача прервана.')
+    if kind=='amneziawg':
+        try: result['log']=AWG_INSTALL_LOG.read_text(errors='replace')
+        except OSError:
+            if result.get('state')=='failed' and result.get('temporaryLog'):
+                result['message']='Установка не удалась. Чтобы получить новый журнал, повторите установку.'
     return result
 
 def start_install(kind):
@@ -105,7 +113,21 @@ def start_install(kind):
     if system_active(unit+'.service'): return {'ok':True,'message':'Установка уже выполняется.'}
     cmd('systemd-run','--unit='+unit,'--collect','--no-block','--property=RuntimeMaxSec=900',
         '/usr/bin/python3','/opt/mollray/native_vpn.py','--install',kind,timeout=10)
-    return {'ok':True,'message':'Установка запущена; обновите статус компонента.'}
+    return {'ok':True,'message':'Установка запущена.'}
+
+def awg_diagnostics(error):
+    """Only for installer subprocesses. Never capture VPN configuration commands."""
+    if not isinstance(error,(subprocess.CalledProcessError,subprocess.TimeoutExpired)):
+        return ''
+    parts=[]
+    for data in (error.stdout,error.stderr):
+        if not data: continue
+        text=data.decode(errors='replace') if isinstance(data,bytes) else data
+        text=re.sub(r'(?i)([a-z][\w+.-]*://)[^/\s]+@',r'\1***@',text)
+        text=re.sub(r'(?i)(https?://[^\s?#]+)[?#]\S+',r'\1?***',text)
+        text=re.sub(r'(?im)\b((?:proxy-)?authorization|password|token|secret|api[_-]?key)\s*[:=].*',r'\1=***',text)
+        parts.append(text.strip()[-3500:])
+    return '\n'.join(parts).strip()
 
 def install(kind):
     import fcntl
@@ -113,29 +135,46 @@ def install(kind):
     os.chmod(ROOT,0o711 if read_state('openvpn') else 0o700)
     directory=folder(kind);directory.mkdir(mode=0o700,exist_ok=True)
     status=directory/'install.json'
-    atomic(status,json.dumps({'state':'running','message':'Проверка зависимостей.'}).encode())
+    lines=[]
+    def progress(message):
+        if kind!='amneziawg': return
+        lines.append(time.strftime('%H:%M:%S ')+message)
+        atomic(AWG_INSTALL_LOG,('\n'.join(lines)[-12000:]+'\n').encode())
+        print(message,file=sys.stderr,flush=True)
+    progress('Установка AmneziaWG. Ожидание блокировки обновлений.')
+    atomic(status,json.dumps({'state':'running','message':'Установка выполняется.'}).encode())
     try:
-        with open('/run/lock/mollray-update.lock','a') as lock:
+        with UPDATE_LOCK.open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
             if kind=='trusttunnel':
                 fetch_trust_binary()
             elif kind=='amneziawg':
-                build_amneziawg()
+                build_amneziawg(progress)
             else:
-                package={'openvpn':'openvpn','amneziawg':'amneziawg-tools'}[kind]
-                binary={'openvpn':'openvpn','amneziawg':'awg'}[kind]
+                package=binary='openvpn'
                 if not package_installed(binary):
                     # Only signed packages already available in configured OS repositories.
                     env=dict(os.environ,DEBIAN_FRONTEND='noninteractive')
                     for args in [('apt-get','update'),('apt-get','install','-y','--no-install-recommends',package)]:
                         subprocess.run(args,env=env,check=True,timeout=350,stdin=subprocess.DEVNULL)
                 if not package_installed(binary): raise ValueError('Пакет не установил нужный исполняемый файл.')
-                if kind=='amneziawg' and not package_installed('awg-quick'):
-                    raise ValueError('Нет awg-quick. Нужен совместимый пакет AmneziaWG.')
         result={'state':'success','message':'Движок установлен. Создайте экземпляр в панели.'}
     except (OSError,ValueError,subprocess.SubprocessError,tarfile.TarError) as error:
-        result={'state':'failed','message':str(error)[:200]+'; см. journalctl -u mollray-vpn-install-'+kind+'.service'}
+        if kind=='amneziawg':
+            if isinstance(error,subprocess.CalledProcessError):
+                message=f'{error.cmd[0]} завершился с кодом {error.returncode}.'
+            elif isinstance(error,subprocess.TimeoutExpired):
+                message=f'{error.cmd[0]}: превышен таймаут {error.timeout} с.'
+            else: message=str(error)[:300]
+            progress(message)
+            detail=awg_diagnostics(error)
+            if detail: progress(detail)
+            result={'state':'failed','message':'Ошибка установки. См. журнал ниже.','temporaryLog':True}
+        else:
+            result={'state':'failed','message':str(error)[:200]+'; см. journalctl -u mollray-vpn-install-'+kind+'.service'}
+    else: progress(result['message'])
     atomic(status,json.dumps(result,ensure_ascii=False).encode())
+    return result['state']=='success'
 
 def clone_official(name,tag,commit,destination):
     """Only build an exact reviewed upstream commit; never execute install.sh."""
@@ -146,9 +185,23 @@ def clone_official(name,tag,commit,destination):
     head=cmd('git','-C',str(destination),'rev-parse','HEAD',timeout=10).decode().strip()
     if head!=commit: raise ValueError('SHA исходного кода '+repository+' не совпадает.')
 
-def build_amneziawg():
+def build_awg_go(source):
+    # Upstream make derives version.go from the verified tag before compiling.
+    env=dict(os.environ,GOTOOLCHAIN='local',GOFLAGS='-trimpath -p=1',GOMAXPROCS='1')
+    # A transient system service may have neither HOME nor a Go build cache.
+    if not env.get('HOME'): env['HOME']=str(Path.home())
+    subprocess.run(['make','generate-version-and-build'],cwd=source,env=env,
+                   check=True,capture_output=True,timeout=450)
+    binary=source/'amneziawg-go'
+    version=cmd(str(binary),'--version',timeout=5).decode(errors='replace').splitlines()
+    if not version or version[0]!='amneziawg-go '+AWG_GO_TAG:
+        raise ValueError('Проверка версии amneziawg-go не прошла.')
+    return binary
+
+def build_amneziawg(progress):
     """Explicit installation action. Do not overwrite another provider's files."""
     needed=('awg','awg-quick','amneziawg-go')
+    progress('Проверка установленных инструментов.')
     present=[shutil.which(x) for x in needed]
     if all(present):
         amneziawg.compatibility('3.1',cmd('awg','--version',timeout=5).decode(errors='replace'))
@@ -158,22 +211,27 @@ def build_amneziawg():
     if any(present):
         raise ValueError('Обнаружена неполная или старая установка AWG. Обновите все три бинарника вручную: awg, awg-quick, amneziawg-go.')
     env=dict(os.environ,DEBIAN_FRONTEND='noninteractive')
-    for args in [('apt-get','update'),('apt-get','install','-y','--no-install-recommends','git','make','gcc','golang-go','ca-certificates')]:
+    for args in [('apt-get','update'),('apt-get','install','-y','--no-install-recommends','git','make','gcc','libc6-dev','golang-go','ca-certificates')]:
+        progress(' '.join(args))
         subprocess.run(args,env=env,check=True,capture_output=True,stdin=subprocess.DEVNULL,timeout=350)
     go_version=cmd('go','version',timeout=5).decode(errors='replace')
+    progress(go_version.strip())
     v=re.search(r'go([0-9]+)\.([0-9]+)',go_version)
     if not v or (int(v.group(1)),int(v.group(2)))<(1,25):
         raise ValueError('Для сборки AmneziaWG 3.1 нужен Go ≥1.25; обновите Go и повторите установку.')
     with tempfile.TemporaryDirectory() as tmp:
         base=Path(tmp);tools=base/'amneziawg-tools';go=base/'amneziawg-go'
+        progress('Загрузка и проверка amneziawg-tools '+AWG_TOOLS_TAG)
         clone_official('tools',AWG_TOOLS_TAG,AWG_TOOLS_SHA,tools)
+        progress('Загрузка и проверка amneziawg-go '+AWG_GO_TAG)
         clone_official('go',AWG_GO_TAG,AWG_GO_SHA,go)
+        progress('Сборка awg (make).')
         subprocess.run(['make','-C',str(tools/'src'),'-j2','wg'],check=True,capture_output=True,timeout=180)
-        goenv=dict(os.environ,GOTOOLCHAIN='local')
-        subprocess.run(['go','build','-trimpath','-o',str(base/'amneziawg-go.bin'),'.'],
-                       cwd=go,env=goenv,check=True,capture_output=True,timeout=450)
+        progress('Сборка amneziawg-go (make → go build) и проверка версии.')
+        engine=build_awg_go(go)
+        progress('Установка в /usr/local/bin и проверка бинарников.')
         pending=[('awg',tools/'src'/'wg'),('awg-quick',tools/'src'/'wg-quick'/'linux.bash'),
-                 ('amneziawg-go',base/'amneziawg-go.bin')]
+                 ('amneziawg-go',engine)]
         for name,path in pending:
             if not path.is_file() or path.stat().st_size==0 or (Path('/usr/local/bin')/name).exists():
                 raise ValueError('Невозможно безопасно установить '+name+'.')
@@ -496,7 +554,7 @@ def start_trust(port,host,cert_name,name):
         raise
     return trust_export(state,name)
 
-def trust_export(state,name):
+def trust_export(state,name,link=False):
     if not system_active(TRUST_UNIT): raise ValueError('Запустите TrustTunnel перед экспортом.')
     if not any(x['name']==name for x in state['clients']): raise ValueError('Клиент не найден.')
     directory=trust_paths()
@@ -506,8 +564,13 @@ def trust_export(state,name):
     with tempfile.TemporaryDirectory() as tmp:
         config=Path(tmp)/'vpn.toml';config.write_text(vpn)
         tls=Path(tmp)/'hosts.toml';tls.write_text(hosts)
-        result=cmd(str(TRUST_BINARY),str(config),str(tls),'-c',name,'-a',protocols.endpoint(state['host'],state['port']),'--format','toml')
+        result=cmd(str(TRUST_BINARY),str(config),str(tls),'-c',name,'-a',protocols.endpoint(state['host'],state['port']),'--format','deeplink' if link else 'toml')
     if not result or len(result)>100_000: raise ValueError('Не получен клиентский конфиг.')
+    if link:
+        # The CLI also prints a web QR URL containing the same credentials.
+        links=[line.strip() for line in result.splitlines() if re.fullmatch(rb'tt://\?[A-Za-z0-9_-]+',line.strip())]
+        if len(links)!=1: raise ValueError('TrustTunnel не вернул корректную ссылку tt://.')
+        return {'content':links[0].decode('ascii'),'type':'tt'}
     return {'filename':name+'.toml','content':result.decode('utf-8')}
 
 def trust_modify(state,name,remove=False):
@@ -788,12 +851,13 @@ def action(request,host,certs):
             if not client: raise ValueError('Клиент не найден.')
             state['clients'].remove(client);awg_apply(state)
         else: trust_modify(state,name,True)
-    elif operation=='export_peer' and kind=='trusttunnel': export=trust_export(state,name)
+    elif operation in ('export_peer','export_link') and kind=='trusttunnel':
+        export=trust_export(state,name,link=operation=='export_link')
+        return {'ok':True,'message':'Ссылка готова.' if operation=='export_link' else 'Конфиг готов.','export':export}
     else: raise ValueError('Неизвестная операция.')
     return {'ok':True,'message':'Изменения сохранены.','export':export}
 
 if __name__=='__main__':
-    import sys
     if os.geteuid()!=0 or len(sys.argv)!=3 or sys.argv[1]!='--install' or sys.argv[2] not in INSTALLABLE:
         raise SystemExit('Invalid arguments')
-    install(sys.argv[2])
+    sys.exit(0 if install(sys.argv[2]) else 1)

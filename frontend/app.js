@@ -307,19 +307,41 @@ async function vpnPage(){
  const kinds=['wireguard','outline-compatible','openvpn','amneziawg','trusttunnel','outline'];
  let selected='wireguard';
  const body=create('section',undefined,'box vpn-engine');
- function showExport(value){
+ function showExport(value,kind,name){
  if(!value?.content)return;
- results.hidden=false;results.replaceChildren(create('h2',value.filename||'Ключ доступа'),create('p',value.once?'Сохраните сейчас: приватный ключ не хранится на сервере.':'Секрет доступа — не публикуйте.','notice'));
+ const link=value.type==='tt';
+ results.hidden=false;results.replaceChildren(create('h2',link?'TrustTunnel · '+name:value.filename||'Ключ доступа'),create('p',value.once?'Сохраните сейчас: приватный ключ не хранится на сервере.':'Секрет доступа — не публикуйте.','notice'));
  const text=create('textarea',undefined,'editor');text.readOnly=true;text.value=value.content;
  const bar=create('div',undefined,'toolbar');bar.append(button('Копировать',()=>navigator.clipboard.writeText(text.value).catch(e=>flash(e.message,true))));
+ if(kind==='trusttunnel'){
+ bar.append(button(link?'Конфиг .toml':'Ссылка tt://',()=>operate(kind,link?'export_peer':'export_link',{name})));
+ if(link){
+ const qr=create('img',undefined,'trust-qr');qr.hidden=true;qr.alt='QR-код TrustTunnel';
+ bar.append(button('Показать QR-код',async()=>{
+ const result=await act(()=>request('qr','POST',{value:text.value}));
+ if(result&&qr.isConnected){qr.src=result.image;qr.hidden=false}
+ }));results.append(qr)
+ }
+ }
  if(value.filename)bar.append(button('Скачать конфиг',()=>{const url=URL.createObjectURL(new Blob([text.value],{type:'text/plain'}));const a=create('a');a.href=url;a.download=value.filename;a.click();setTimeout(()=>URL.revokeObjectURL(url),2000)},'primary'));
  bar.append(button('Закрыть',()=>{results.replaceChildren();results.hidden=true}));results.append(text,bar);results.scrollIntoView({block:'start'})
  }
  let snapshot=data;
+ let pollTimer,starting=false;
+ async function refreshInstall(marker){
+ if(!marker.isConnected)return;
+ try{
+ const next=await request('vpn');
+ if(!marker.isConnected)return;
+ starting=false;snapshot=next;draw()
+ }catch(e){if(marker.isConnected){starting=false;flash(e.message,true);draw(false)}}
+ }
  async function operate(kind,operation,extra={}){
  const result=await act(()=>request('vpn/action','POST',{kind,operation,revision:snapshot.revision,...extra}));
  if(!result||!view.isConnected)return;
- if(result.export)showExport(result.export);
+ if(result.export)showExport(result.export,kind,extra.name);
+ if(kind==='amneziawg'&&operation==='install'&&selected===kind){starting=true;draw();return}
+ if(kind==='trusttunnel'&&['revoke_peer','stop'].includes(operation)){results.replaceChildren();results.hidden=true}
  try{snapshot=await request('vpn');if(view.isConnected)draw()}catch(e){flash('Операция завершена, перечитать состояние не удалось: '+e.message,true)}
  }
  function clientForm(parent,kind,operation,tag,withPort=false){
@@ -355,13 +377,15 @@ async function vpnPage(){
  for(const row of rows||[]){
  const tr=create('tr'),actions=create('td'),name=row.id??row.name;
  tr.append(create('td',row.label?row.label+' · '+name:name),create('td',[row.address,row.expires,row.port,row.lastHandshake?'Handshake: '+new Date(row.lastHandshake*1000).toLocaleString('ru-RU'):null,Number.isFinite(row.rxBytes)?'↓ '+(row.rxBytes/1048576).toFixed(2)+' МиБ':null,Number.isFinite(row.txBytes)?'↑ '+(row.txBytes/1048576).toFixed(2)+' МиБ':null].filter(Boolean).join(' · ')||'—'));
- if(['outline-compatible','outline','trusttunnel'].includes(kind))actions.append(button('Ключ',()=>operate(kind,kind==='outline'?'export':'export_peer',{name,...(tag?{tag}:{})})));
+ if(kind==='trusttunnel')actions.append(button('Ссылка tt://',()=>operate(kind,'export_link',{name})),button('Конфиг .toml',()=>operate(kind,'export_peer',{name})));
+ if(['outline-compatible','outline'].includes(kind))actions.append(button('Ключ',()=>operate(kind,kind==='outline'?'export':'export_peer',{name,...(tag?{tag}:{})})));
  actions.append(button('Отозвать',()=>operate(kind,kind==='outline'?'revoke':'revoke_peer',{name,...(tag?{tag}:{})}),'danger'));tr.append(actions);table.append(tr)
  }
  if(rows?.length)parent.append(table);else parent.append(create('p','Клиентов пока нет.','muted'));
  }
- function draw(){
- pages.replaceChildren();for(const kind of kinds)pages.append(button(labels[kind],()=>{selected=kind;draw()},kind===selected?'primary':''));
+ function draw(auto=true){
+ clearTimeout(pollTimer);
+ pages.replaceChildren();for(const kind of kinds)pages.append(button(labels[kind],()=>{if(selected==='trusttunnel'&&kind!==selected){results.replaceChildren();results.hidden=true}selected=kind;draw()},kind===selected?'primary':''));
  body.replaceChildren(create('h2',labels[selected]),create('p',descriptions[selected],'muted'));
  if(['wireguard','outline-compatible'].includes(selected)){
  for(const instance of (snapshot.xray||[]).filter(x=>x.kind===selected)){
@@ -380,8 +404,25 @@ async function vpnPage(){
  if(info.active){clients(body,selected,info.clients);clientForm(body,selected,'create')};return
  }
  body.append(create('p',info.active?'Служба активна':info.configured?'Настроена, остановлена':info.installed?'Движок установлен':'Движок не установлен',info.active?'pill up':'pill down'));
- if(info.install?.message)body.append(create('p',info.install.message,info.install.state==='failed'?'notice':'muted'));
+ if(info.install?.message&&!(selected==='amneziawg'&&starting))body.append(create('p',info.install.message,info.install.state==='failed'?'notice':'muted'));
  if(selected==='amneziawg'){
+ const running=starting||info.install?.state==='running';
+ const log=starting?'Запуск установки…':info.install?.log;
+ const bar=create('div',undefined,'toolbar');
+ if(log){
+ const output=create('pre',log,'awg-install-log');
+ body.append(create('h3','Временный журнал установки'),output);
+ output.scrollTop=output.scrollHeight;
+ bar.append(button('Копировать журнал',async()=>{
+ try{await navigator.clipboard.writeText(log);flash('Журнал скопирован.')}
+ catch{flash('Не удалось скопировать. Выделите текст журнала вручную.',true)}
+ }))
+ }
+ bar.append(button('Обновить статус',()=>refreshInstall(bar)));body.append(bar);
+ if(running){
+ if(auto)pollTimer=setTimeout(()=>refreshInstall(bar),2500);
+ return
+ }
  if(info.toolsVersion)body.append(create('p','Установленные инструменты: '+info.toolsVersion,'muted'));
  if(info.compatibilityError)body.append(create('p',info.compatibilityError,'notice'));
  if(info.profile){

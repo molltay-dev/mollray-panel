@@ -3,6 +3,7 @@ import base64
 import configparser
 import json
 import os
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -181,8 +182,55 @@ class NativeIntegrationTest(unittest.TestCase):
                 write.assert_not_called()
                 self.assertTrue(any(c.args[:2]==('awg','showconf') for c in command.call_args_list))
 
+class InstallerTests(unittest.TestCase):
+    def test_failure_output_is_temporary_bounded_and_replaced_on_retry(self):
+        error=subprocess.CalledProcessError(2,['make'],output=b'x'*20000,
+            stderr=b'go: https://user:pass@proxy.example/mod?key=abc\nAuthorization: Bearer priv\ncompile failed')
+        with tempfile.TemporaryDirectory() as tmp, patch.object(native,'ROOT',Path(tmp)), \
+                patch.object(native,'AWG_INSTALL_LOG',Path(tmp)/'install.log'), \
+                patch.object(native,'UPDATE_LOCK',Path(tmp)/'lock'), \
+                patch.object(native,'build_amneziawg',side_effect=[error,None]), \
+                patch('sys.stderr') as journal:
+            self.assertFalse(native.install('amneziawg'))
+            state=native.install_state('amneziawg')
+            self.assertEqual(state['state'],'failed')
+            self.assertIn('compile failed',state['log'])
+            self.assertIn('compile failed',str(journal.write.call_args_list))
+            self.assertLessEqual(len(state['log']),12001)
+            for secret in ['user:pass','abc','priv']:
+                self.assertNotIn(secret,state['log'])
+            self.assertEqual(native.AWG_INSTALL_LOG.stat().st_mode & 0o777,0o600)
+            self.assertNotIn('compile failed',(Path(tmp)/'amneziawg/install.json').read_text())
+            self.assertTrue(native.install('amneziawg'))
+            self.assertNotIn('compile failed',native.install_state('amneziawg')['log'])
+            native.AWG_INSTALL_LOG.unlink()
+            self.assertEqual(native.install_state('amneziawg')['state'],'success')
+
+    def test_interruption_preserves_the_last_stage_only_for_awg(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(native,'ROOT',Path(tmp)), \
+                patch.object(native,'AWG_INSTALL_LOG',Path(tmp)/'install.log'), \
+                patch.object(native,'system_active',return_value=False):
+            native.AWG_INSTALL_LOG.write_text('building')
+            for kind in ['amneziawg','trusttunnel']:
+                native.atomic(native.folder(kind)/'install.json',b'{"state":"running"}')
+                status=native.install_state(kind)
+                self.assertEqual(status['state'],'failed')
+                self.assertEqual(status.get('log'),'building' if kind=='amneziawg' else None)
+        error=subprocess.TimeoutExpired(['make'],5,stderr=b'module timeout')
+        self.assertIn('module timeout',native.awg_diagnostics(error))
+
 @unittest.skipUnless(os.environ.get('MOLLRAY_TEST_AWG'), 'Pinned amneziawg-tools unavailable')
 class RealParserTests(unittest.TestCase):
+    def test_official_go_engine_build_and_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/'amneziawg-go'
+            try:
+                native.clone_official('go',native.AWG_GO_TAG,native.AWG_GO_SHA,source)
+                binary=native.build_awg_go(source)
+            except subprocess.CalledProcessError as error:
+                self.fail(native.awg_diagnostics(error))
+            self.assertIn(native.AWG_GO_TAG,native.cmd(str(binary),'--version').decode())
+
     def test_official_awg_31_keys_match_cryptography_and_quick_strip(self):
         import subprocess
         awg=os.environ['MOLLRAY_TEST_AWG']

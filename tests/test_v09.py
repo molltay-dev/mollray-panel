@@ -115,6 +115,21 @@ class NativeTests(unittest.TestCase):
         text=native.awg_render(state)
         self.assertIn('Address = 10.79.0.1/24',text);self.assertIn('AllowedIPs = 10.79.0.2/32',text)
         self.assertNotIn('PostUp',text);self.assertNotIn('0.0.0.0/0',text)
+    def test_trust_link_is_explicit_and_excludes_external_qr_url(self):
+        state={'host':'vpn.example.org','port':24443,'cert':'vpn.example.org','clients':[{'name':'alice'}]}
+        request={'kind':'trusttunnel','operation':'export_link','name':'alice'}
+        with patch.object(native,'read_state',return_value=state),patch.object(native,'system_active',return_value=True), \
+                patch.object(native,'cmd',return_value=b'tt://?abc-123_\n\nQR: https://example.org/#tt=abc-123_\n') as command:
+            result=native.action(request,'vpn.example.org',[])
+            self.assertEqual(result['export'],{'type':'tt','content':'tt://?abc-123_'})
+            self.assertEqual(command.call_args.args[-2:],('--format','deeplink'))
+            for data in [b'not a link',b'tt://?a\ntt://?b',b'tt://?a bad']:
+                command.return_value=data
+                with self.assertRaises(ValueError): native.action(request,'vpn.example.org',[])
+            command.reset_mock()
+            with self.assertRaises(ValueError): native.trust_export(state,'bob',True)
+            command.assert_not_called()
+
     def test_trust_config_uses_existing_cert_and_unprivileged_service(self):
         vpn,hosts,unit=native.trust_config(Path('/var/lib/mollray-vpn/trusttunnel'),24443,'vpn.example.org','vpn.example.org')
         parsed=tomllib.loads(vpn);self.assertFalse(parsed['allow_private_network_connections'])
@@ -207,6 +222,12 @@ class TrustIntegrationTests(unittest.TestCase):
                     exported=subprocess.run([binary,str(directory/'vpn.toml'),str(directory/'hosts.toml'),'-c','alice','-a','localhost:'+str(port),'--format','toml'],check=True,capture_output=True,timeout=10)
                     self.assertIn(b'alice',exported.stdout)
                     self.assertIn(b'synthetic-test-password',exported.stdout)
+                    state={'host':'localhost','port':port,'cert':'localhost','clients':[{'name':'alice'}]}
+                    with patch.object(native,'system_active',return_value=True),patch.object(native,'TRUST_BINARY',Path(binary)), \
+                            patch.object(native,'trust_config',return_value=(vpn,hosts,'')):
+                        link=native.trust_export(state,'alice',link=True)
+                        self.assertRegex(link['content'],r'^tt://\?[A-Za-z0-9_-]+$')
+                        self.assertEqual(native.trust_export(state,'alice')['filename'],'alice.toml')
                 finally:
                     process.terminate()
                     try:process.wait(timeout=5)

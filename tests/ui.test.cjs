@@ -541,3 +541,45 @@ test('AmneziaWG profile editor hides header key and guards active clients',async
  assert.match(d.querySelector('.vpn-engine').textContent,/МиБ/);
  }finally{dom.window.close()}
 });
+
+test('AmneziaWG polls the installer and copies the failed build log as text',async()=>{
+ let state={kind:'amneziawg',installed:false,clients:[]},copied='',poll;
+ const {dom,w,d,button}=await setup(config,{'api/vpn':()=>({ok:true,native:[state]}),'api/vpn/action':()=>({ok:true})});
+ try{
+ w.navigator.clipboard={writeText:async value=>{copied=value}};
+ const timer=w.setTimeout.bind(w);
+ w.setTimeout=(fn,ms,...args)=>ms===2500?(poll=fn,12345):timer(fn,ms,...args);
+ button('VPN-протоколы').click();await waitFor(()=>button('AmneziaWG'));button('AmneziaWG').click();
+ button('Установить движок').click();await waitFor(()=>poll);
+ state={...state,install:{state:'running',log:'go build'}};
+ await poll();
+ assert.equal(d.querySelector('.awg-install-log').textContent,'go build');
+ assert.equal(button('Установить движок'),undefined);
+ state={...state,install:{state:'failed',log:'error: <img src=x>'}};
+ await poll();
+ assert.ok(button('Установить движок'));
+ assert.equal(d.querySelector('.awg-install-log img'),null);
+ button('Копировать журнал').click();
+ await waitFor(()=>d.getElementById('alert').textContent==='Журнал скопирован.');
+ assert.equal(copied,state.install.log);
+ }finally{dom.window.close()}
+});
+
+test('TrustTunnel client can export tt://, render local QR and switch to TOML',async()=>{
+ const state={ok:true,native:[{kind:'trusttunnel',active:true,installed:true,configured:true,clients:[{name:'alice'}]}]};
+ const {dom,d,button,calls}=await setup(config,{'api/vpn':state,'api/vpn/action':options=>{
+ const payload=JSON.parse(options.body);
+ return {ok:true,export:payload.operation==='export_link'?{type:'tt',content:'tt://?abc'}:{filename:'alice.toml',content:'server'}}
+ },'api/qr':{ok:true,image:'data:image/svg+xml;base64,QQ=='}});
+ try{
+ button('VPN-протоколы').click();await waitFor(()=>button('TrustTunnel'));button('TrustTunnel').click();
+ button('Ссылка tt://').click();await waitFor(()=>button('Показать QR-код'));
+ assert.equal(d.querySelector('textarea').value,'tt://?abc');
+ assert.equal(JSON.parse(calls.find(c=>c.url==='api/vpn/action').options.body).name,'alice');
+ button('Показать QR-код').click();await waitFor(()=>d.querySelector('.trust-qr')?.src);
+ assert.equal(JSON.parse(calls.find(c=>c.url==='api/qr').options.body).value,'tt://?abc');
+ button('Конфиг .toml').click();await waitFor(()=>button('Скачать конфиг'));
+ assert.equal(d.querySelector('.trust-qr'),null);
+ assert.equal(d.querySelector('textarea').value,'server');
+ }finally{dom.window.close()}
+});
