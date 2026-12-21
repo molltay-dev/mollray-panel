@@ -2,6 +2,8 @@
 """Authenticated developer-only interface for mollray; listener is loopback-only."""
 import base64
 import io
+import ipaddress
+import vault
 import hashlib
 import html
 import hmac
@@ -168,6 +170,54 @@ VE0tje7twWXL5Gb1sfcXRzsCAwEAAQ==
     except (OSError,RecursionError) as error:
         raise ValueError('Happ API недоступен: '+type(error).__name__+'. Можно выбрать локальный crypt4.') from error
 
+AUDIT=pathlib.Path('/var/lib/mollray-audit/events')
+AUDIT_LOCK=threading.Lock()
+SESSION_LIMIT=32
+
+def audit(event,status,ip):
+    record={'time':int(time.time()),'event':event,'code':status,'ip':ip}
+    try:
+        with AUDIT_LOCK:
+            line=vault.seal(json.dumps(record).encode(),'audit')+b'\n'
+            if AUDIT.exists() and AUDIT.stat().st_size>=262144:
+                AUDIT.replace(AUDIT.with_suffix('.previous'))
+            fd=os.open(AUDIT,os.O_APPEND|os.O_CREAT|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+            with os.fdopen(fd,'ab') as stream: stream.write(line)
+    except (OSError,ValueError):
+        print('mollray: журнал действий недоступен',flush=True)
+
+def recent_events():
+    with AUDIT_LOCK:
+        lines=[]
+        for path in (AUDIT.with_suffix('.previous'),AUDIT):
+            if path.exists(): lines.extend(path.read_bytes().splitlines())
+        return [json.loads(vault.unseal(line,'audit')) for line in reversed(lines[-100:])]
+
+def prune(now):
+    for token,row in list(SESSIONS.items()):
+        if row['expires']<=now: del SESSIONS[token]
+    for ip,stamps in list(ATTEMPTS.items()):
+        if not stamps or stamps[-1]<=now-600: del ATTEMPTS[ip]
+
+def client_ip(handler):
+    try: return str(ipaddress.ip_address(handler.headers.get('X-Real-IP',handler.client_address[0])))
+    except ValueError: return handler.client_address[0]
+
+def session_key(token):
+    return hashlib.sha256(token.encode()).digest()
+
+def security_state(current):
+    with ACCESS_LOCK:
+        prune(time.time())
+        rows=[{**{k:r[k] for k in ('id','ip','created','last','expires','device')},'current':r is current}
+              for r in SESSIONS.values()]
+    report=ROOT.parent/'dependency-report'
+    packages=report.read_text().split() if report.is_file() else []
+    try: return {'ok':True,'sessions':rows,'events':recent_events(),'packages':packages}
+    except (OSError,ValueError):
+        return {'ok':True,'sessions':rows,'events':[],'warning':'Не удалось проверить журнал действий.'}
+
+
 def get_session(cookie_header):
     cookie = http.cookies.SimpleCookie()
     try: cookie.load(cookie_header or '')
@@ -175,11 +225,12 @@ def get_session(cookie_header):
     token = cookie.get('mollray_session')
     if not token: return None
     with ACCESS_LOCK:
-        record = SESSIONS.get(token.value)
+        record = SESSIONS.get(session_key(token.value))
         if not record: return None
         if record['expires'] < time.time():
-            SESSIONS.pop(token.value, None)
+            SESSIONS.pop(session_key(token.value), None)
             return None
+        record['last']=int(time.time())
         return record
 
 class Threaded(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -188,8 +239,10 @@ class Threaded(socketserver.ThreadingMixIn, http.server.HTTPServer):
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.0'
     def respond(self, code, body=b'', kind='text/html; charset=utf-8', extra=None):
+        if getattr(self,'audit_event',None):
+            audit(self.audit_event,code,client_ip(self))
         self.send_response(code)
-        for k, v in {'Content-Type': kind, 'Content-Length': str(len(body)), 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'same-origin', 'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'"}.items():
+        for k, v in {'Content-Type': kind, 'Content-Length': str(len(body)), 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'"}.items():
             self.send_header(k, v)
         for k, v in (extra or {}).items(): self.send_header(k, v)
         self.end_headers()
@@ -263,6 +316,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not session: return self.jsend(401, {'ok': False, 'error': 'Нужна авторизация.'})
             route = suffix[4:]
             if route == 'session': return self.jsend(200, {'ok': True, 'csrf': session['csrf']})
+            if route == 'security': return self.jsend(200,security_state(session))
             if route == 'metrics':
                 try: return self.jsend(200,metrics.sample())
                 except (OSError,ValueError,KeyError) as error: return self.jsend(503,{'ok':False,'error':'Не удалось прочитать метрики Linux.'})
@@ -283,12 +337,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.respond(200, login_page())
             return self.respond(404, b'Not found', 'text/plain; charset=utf-8')
         if suffix == 'logout':
+            self.audit_event='logout'
             raw_cookie = http.cookies.SimpleCookie()
             try: raw_cookie.load(self.headers.get('Cookie', ''))
             except Exception: pass
             with ACCESS_LOCK:
                 token = raw_cookie.get('mollray_session')
-                if token: SESSIONS.pop(token.value, None)
+                if token: SESSIONS.pop(session_key(token.value), None)
             cookie = self.make_cookie('', maxage=0)
             return self.respond(303, b'', extra={'Location': BASE, 'Set-Cookie': cookie})
         files = {'': ('index.html', 'text/html; charset=utf-8'), 'index.html': ('index.html', 'text/html; charset=utf-8'), 'style.css': ('style.css', 'text/css; charset=utf-8'), 'app.js': ('app.js', 'application/javascript; charset=utf-8')}
@@ -322,9 +377,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if suffix is None: return self.respond(404, b'Not found', 'text/plain; charset=utf-8')
         if not self.same_origin(): return self.jsend(403, {'ok': False, 'error': 'Проверка Origin не пройдена.'})
         if suffix == '':
+            self.audit_event='login'
             with ACCESS_LOCK:
                 now = time.time()
-                key = self.headers.get('X-Real-IP', self.client_address[0])[:100]
+                prune(now)
+                key=client_ip(self)
+                if key not in ATTEMPTS and len(ATTEMPTS)>=4096:
+                    return self.respond(429,login_page('Слишком много попыток. Повторите позже.'))
                 stamps = [t for t in ATTEMPTS.get(key, []) if t > now - 600]
                 if len(stamps) >= 8:
                     ATTEMPTS[key] = stamps
@@ -344,13 +403,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.respond(401, login_page('Неверные данные.'))
             token = secrets.token_urlsafe(32)
             with ACCESS_LOCK:
-                SESSIONS[token] = {'expires': time.time() + 8 * 3600, 'csrf': secrets.token_urlsafe(32)}
+                if len(SESSIONS)>=SESSION_LIMIT:
+                    del SESSIONS[min(SESSIONS,key=lambda k:SESSIONS[k]['last'])]
+                now=int(time.time())
+                SESSIONS[session_key(token)]={'id':secrets.token_hex(16),'created':now,'last':now,
+                    'expires':now+8*3600,'csrf':secrets.token_urlsafe(32),'ip':key,
+                    'device':self.headers.get('User-Agent','')[:140]}
                 ATTEMPTS.pop(key, None)
             return self.respond(303, b'', extra={'Location': BASE, 'Set-Cookie': self.make_cookie(token)})
         if not suffix.startswith('api/'): return self.jsend(404, {'ok': False, 'error': 'Адрес не найден.'})
         session = self.session()
         if not session: return self.jsend(401, {'ok': False, 'error': 'Нужна авторизация.'})
-        if not hmac.compare_digest(self.headers.get('X-MollRay-CSRF', ''), session['csrf']):
+        self.audit_event='request'
+        csrf=self.headers.get('X-MollRay-CSRF','')
+        if not csrf.isascii() or not hmac.compare_digest(csrf,session['csrf']):
             return self.jsend(403, {'ok': False, 'error': 'CSRF token неверный.'})
         if self.headers.get('Content-Type', '').split(';')[0].strip() != 'application/json':
             return self.jsend(415, {'ok': False, 'error': 'Нужен JSON.'})
@@ -359,11 +425,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not isinstance(request, dict): raise ValueError('Ожидался JSON-объект.')
         except (ValueError, UnicodeError) as error:
             return self.jsend(400, {'ok': False, 'error': str(error)})
+        if suffix=='api/security/revoke':
+            target=request.get('id')
+            self.audit_event='revoke_others' if target=='others' else 'revoke_session'
+            with ACCESS_LOCK:
+                if not any(row is session for row in SESSIONS.values()):
+                    return self.jsend(401,{'ok':False,'error':'Сессия истекла.'})
+                remove=[k for k,row in SESSIONS.items() if row is not session and target in ('others',row['id'])]
+                if not remove and target!='others':
+                    return self.jsend(404,{'ok':False,'error':'Другая сессия не найдена.'})
+                for k in remove: del SESSIONS[k]
+            return self.jsend(200,{'ok':True,'message':'Завершено сессий — '+str(len(remove))})
         if suffix == 'api/subscription/crypto':
+            self.audit_event='subscription_crypto'
             try: return self.jsend(200,encrypted_subscription(request))
             except (ValueError,OSError) as error: return self.jsend(400,{'ok':False,'error':str(error)})
             except ImportError: return self.jsend(503,{'ok':False,'error':'Не установлен официальный кодировщик INCY или python3-cryptography.'})
         if suffix == 'api/qr':
+            self.audit_event='qr'
             value = request.get('value')
             if not isinstance(value, str) or not value or len(value.encode('utf-8')) > 1800:
                 return self.jsend(400, {'ok': False, 'error': 'Ссылка должна занимать не более 1800 байт.'})
@@ -381,6 +460,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         paths = {'routing/workspace/validate':'workspace_validate','routing/workspace/apply':'workspace_apply','vpn/action': 'vpn_action', 'profiles/save': 'profiles_save', 'routing/validate': 'routing_validate', 'routing/apply': 'routing_apply', 'integrations/start': 'integrations_start', 'egress/apply': 'egress_apply', 'subscription/save': 'subscription_save', 'update/start': 'update_start', 'certificate/prepare': 'certificate_prepare', 'reality/generate': 'reality_generate', 'reality/scan': 'reality_scan', 'reality/keypair': 'reality_keypair', 'reality/public': 'reality_public', 'telemt/apply': 'telemt_apply', 'xray/validate': 'xray_validate', 'xray/apply': 'xray_apply', 'site/save': 'site_write', 'nginx/test': 'nginx_test', 'service': 'service'}
         action = paths.get(suffix[4:])
         if not action: return self.jsend(404, {'ok': False, 'error': 'Операция не найдена.'})
+        self.audit_event=action
+        if action in ('vpn_action','service') and request.get('operation') in (
+                'create','install','add_peer','revoke_peer','export_peer','export_link','start','stop','restart','reload','delete','profile','configure','export','revoke'):
+            self.audit_event+='.'+request['operation']
         payload = {'action': action}
         if action == 'integrations_start' and 'psiphonMode' in request:
             if request['psiphonMode'] not in ('auto','packet','socks'):

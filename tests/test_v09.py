@@ -85,7 +85,7 @@ class NativeTests(unittest.TestCase):
         self.assertNotEqual(native.secret_pem(server_key),native.secret_pem(client_key))
         with tempfile.TemporaryDirectory() as tmp:
             directory=Path(tmp)
-            (directory/'ca.pem').write_bytes(native.cert_pem(ca));(directory/'ca.key').write_bytes(native.secret_pem(ca_key))
+            (directory/'ca.pem').write_bytes(native.cert_pem(ca));(directory/'ca.key').write_bytes(native.vault.seal(native.secret_pem(ca_key),'openvpn-ca'))
             crl=x509.load_pem_x509_crl(native.crl_bytes(directory,[str(client.serial_number)]))
             self.assertTrue(crl.is_signature_valid(ca.public_key()))
             self.assertEqual(crl[0].serial_number,client.serial_number)
@@ -100,7 +100,7 @@ class NativeTests(unittest.TestCase):
             with patch.object(native,'ROOT',root):
                 directory=native.folder('openvpn');directory.mkdir()
                 ca_key,ca=native.issue_cert('Test CA')
-                (directory/'ca.pem').write_bytes(native.cert_pem(ca));(directory/'ca.key').write_bytes(native.secret_pem(ca_key))
+                (directory/'ca.pem').write_bytes(native.cert_pem(ca));(directory/'ca.key').write_bytes(native.vault.seal(native.secret_pem(ca_key),'openvpn-ca'))
                 native.cmd('openvpn','--genkey','tls-crypt-v2-server',str(directory/'tls-crypt-v2.key'))
                 state={'port':1194,'clients':[],'revoked':[]}
                 data=native.openvpn_add(state,'alice','vpn.example.org')

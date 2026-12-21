@@ -14,6 +14,12 @@ from urllib.parse import urlencode
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'backend'))
+import vault
+# Never read or generate production keys when running tests during upgrade.
+_test_keys=tempfile.TemporaryDirectory()
+vault.KEYS=Path(_test_keys.name)
+for name in ('panel.key','agent.key'):
+    (vault.KEYS/name).write_bytes(os.urandom(32))
 
 def load(path,name):
     spec=importlib.util.spec_from_file_location(name,ROOT/path)
@@ -197,6 +203,7 @@ class WebTests(unittest.TestCase):
         self.module=load('backend/server.py','mollray_server')
         self.temp=tempfile.TemporaryDirectory()
         self.module.ROOT=Path(self.temp.name)
+        self.module.AUDIT=Path(self.temp.name)/'audit.log'
         state=patch.object(self.module.subscriptions,'STATE',Path(self.temp.name)/'feeds.json')
         state.start()
         self.addCleanup(state.stop)

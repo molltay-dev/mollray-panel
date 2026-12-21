@@ -13,7 +13,6 @@ NGINX_SITE=/etc/nginx/sites-available/mollray.conf
 SERVICE_FILE=/etc/systemd/system/mollray-panel.service
 AGENT_SERVICE=/etc/systemd/system/mollray-agent.service
 PANEL_ENV="$CONFIG_DIR/panel.env"
-PANEL_PASS="$CONFIG_DIR/admin-password"
 
 if [[ ${EUID} -ne 0 ]]; then echo 'Ошибка: запустите от root (sudo bash install.sh).' >&2; exit 1; fi
 if [[ ! -r /etc/os-release ]]; then echo 'Неизвестная ОС.' >&2; exit 1; fi
@@ -111,26 +110,42 @@ else
 certbot certonly --webroot -w /var/lib/letsencrypt --non-interactive --agree-tos -m "$CERT_EMAIL" --keep-until-expiring -d "$DOMAIN" || fail 'Certbot не выдал сертификат. Проверьте DNS/80, затем повторите настройку вручную; Nginx оставлен на HTTP.'
 fi
 
-log 'Установка Xray по официальному скрипту (после загрузки сохраняется локальная копия).'
-XRAY_INSTALLER=$(mktemp)
-trap 'rm -f "${XRAY_INSTALLER:-}"' EXIT
-curl -fsSL --retry 3 https://raw.githubusercontent.com/XTLS/Xray-install/main/install-release.sh -o "$XRAY_INSTALLER"
-bash "$XRAY_INSTALLER" install
-# Do not activate a proxy listener until explicitly configured in the UI.
+log 'Проверка установщиков и архивов Xray и Telemt.'
+STAGE=$(mktemp -d)
+trap 'rm -rf -- "$STAGE"' EXIT
+fetch_verified() {
+    curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 3 "$1" -o "$STAGE/$2"
+    printf '%s  %s\n' "$3" "$STAGE/$2" | sha256sum --check --status || fail "SHA-256 не совпадает для $2."
+}
+case "$(uname -m)" in
+    x86_64)
+        XRAY_ARCH=64
+        XRAY_HASH=b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82
+        TELEMT_ARCH=x86_64
+        TELEMT_HASH=0570762ddcd79530d666b09e955b955bb52c9e134cc8b8ed1a0f50ad28d58a0e ;;
+    aarch64|arm64)
+        XRAY_ARCH=arm64-v8a
+        XRAY_HASH=64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be
+        TELEMT_ARCH=aarch64
+        TELEMT_HASH=f0d3d06d029f2b21dc66a44069bcc7bd20d32fcb34b5867c5250cee647785de6 ;;
+    *) fail 'Для этой архитектуры отсутствуют проверенные архивы.' ;;
+esac
+fetch_verified https://raw.githubusercontent.com/XTLS/Xray-install/9d3ad49a3294d4c1d042f1fb6a16360b4d1befd1/install-release.sh xray.sh 91fd40e9b6f222b5819f3ba91f0bfb4bb8c4d425a7c0ffe9d8b155d25ed79609
+fetch_verified "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-$XRAY_ARCH.zip" xray.zip "$XRAY_HASH"
+bash "$STAGE/xray.sh" install --local "$STAGE/xray.zip"
 systemctl disable --now xray.service 2>/dev/null || true
-
-log 'Установка Telemt MTProxy (официальный скрипт; сервис пока не запускается).'
-TELEMT_INSTALLER=$(mktemp)
-trap 'rm -f "${XRAY_INSTALLER:-}" "${TELEMT_INSTALLER:-}"' EXIT
-curl -fsSL --retry 3 https://raw.githubusercontent.com/telemt/telemt/main/install.sh -o "$TELEMT_INSTALLER"
 TELEMT_PORT=17443
-if ss -ltnH | awk '{print $4}' | grep -Eq ":${TELEMT_PORT}$"; then
-  log 'ВНИМАНИЕ: порт 17443 занят; пропускаем установку Telemt, панель продолжит работу.'
-elif ! sh "$TELEMT_INSTALLER" --lang ru --domain "$DOMAIN" --port "$TELEMT_PORT"; then
-  log 'ВНИМАНИЕ: Telemt не удалось установить. Панель продолжит установку; Telemt можно установить позже.'
+if ss -ltnH | awk '{print $4}' | grep -Eq ":$TELEMT_PORT$"; then
+  log 'ВНИМАНИЕ: порт 17443 занят, пропускаем установку Telemt.'
+else
+  fetch_verified https://raw.githubusercontent.com/telemt/telemt/dac7aeeeda55951cf03a229ee9357e2af558d45e/install.sh telemt.sh ec61f3ec917a1a20b5ac6725cf60cb35884e44c882524d63cc65bd7266b06a8f
+  fetch_verified "https://github.com/telemt/telemt/releases/download/3.5.17/telemt-$TELEMT_ARCH-linux-gnu.tar.gz" telemt.tar.gz "$TELEMT_HASH"
+  # Use only the verified local archive, including on v3 CPUs.
+  sed -i '/^fetch_file() {$/,/^}$/c\fetch_file() { cp -- "$MOLLRAY_ARCHIVE" "$2"; }' "$STAGE/telemt.sh"
+  grep -Fqx 'fetch_file() { cp -- "$MOLLRAY_ARCHIVE" "$2"; }' "$STAGE/telemt.sh" || fail 'Не удалось подключить архив Telemt.'
+  MOLLRAY_ARCHIVE="$STAGE/telemt.tar.gz" sh "$STAGE/telemt.sh" 3.5.17 --lang ru --domain "$DOMAIN" --port "$TELEMT_PORT" || log 'ВНИМАНИЕ: Telemt не удалось установить.'
 fi
 systemctl disable --now telemt.service 2>/dev/null || true
-log 'Telemt WEB Proxy — режим того же Telemt, отдельный пакет не нужен. Режим не включаем до настройки Nginx и Telemt.'
 
 log 'Подготовка веб-приложения панели.'
 PANEL_LOGIN=$(random_chars 20)
@@ -139,8 +154,7 @@ PANEL_PATH1=$(random_chars 20)
 PANEL_PATH2=$(random_chars 20)
 PANEL_PATH="/$PANEL_PATH1/$PANEL_PATH2/"
 # PBKDF2 with random salt and constant-time comparison at runtime (600k iterations).
-export PANEL_PASSWORD
-HASH=$(python3 - <<'PY'
+HASH=$(PANEL_PASSWORD="$PANEL_PASSWORD" python3 - <<'PY'
 import hashlib, os, secrets
 salt=secrets.token_bytes(16)
 key=hashlib.pbkdf2_hmac('sha256',os.environ['PANEL_PASSWORD'].encode(),salt,600_000)
@@ -155,14 +169,11 @@ MOLLRAY_PANEL_PORT=$PANEL_PORT
 MOLLRAY_SITE_DOMAIN=$DOMAIN
 ENV
 chmod 0600 "$PANEL_ENV"
-printf '%s\n' "$PANEL_PASSWORD" > "$PANEL_PASS"
-chmod 0600 "$PANEL_PASS"
-
 # Fetch all application files from one immutable commit of the trusted repository.
 COMMIT=$(curl -fsSL --retry 3 https://api.github.com/repos/molltay-dev/mollray-panel/commits/main | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])')
 [[ $COMMIT =~ ^[0-9a-f]{40}$ ]] || fail 'GitHub не вернул корректный SHA.'
 SOURCE="https://raw.githubusercontent.com/molltay-dev/mollray-panel/$COMMIT"
-for f in server.py agent.py subscriptions.py metrics.py updater.py deploy.py provision.py egress.py protocols.py amneziawg.py native_vpn.py; do
+for f in vault.py server.py agent.py subscriptions.py metrics.py updater.py deploy.py provision.py egress.py protocols.py amneziawg.py native_vpn.py; do
   curl -fsSL --retry 3 "$SOURCE/backend/$f" -o "$APP_DIR/$f"
   chmod 0755 "$APP_DIR/$f"
 done
@@ -182,6 +193,9 @@ done
 printf '%s\n' "$COMMIT" > "$APP_DIR/COMMIT"
 chmod 0644 "$APP_DIR/COMMIT"
 python3 -m compileall -q "$APP_DIR"
+python3 "$APP_DIR/vault.py" setup
+python3 "$APP_DIR/vault.py" migrate "$STAGE/migration"
+install -d -m 0700 -o mollray -g mollray /var/lib/mollray-audit
 node --check "$APP_DIR/frontend/app.js"
 cat > "$SERVICE_FILE" <<SERVICE
 [Unit]
@@ -199,6 +213,7 @@ RestartSec=3
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
+ReadWritePaths=/var/lib/mollray-audit
 ProtectHome=true
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_INET AF_UNIX
@@ -265,6 +280,7 @@ server {
         return 404;
     }
     location ^~ $PANEL_PATH {
+        access_log off;
         proxy_pass http://127.0.0.1:$PANEL_PORT;
         proxy_http_version 1.1;
         proxy_set_header Host \$http_host;
@@ -301,6 +317,7 @@ python3 "$APP_DIR/provision.py" --start || log 'Не удалось запуст
 
 log 'Установка завершена.'
 printf '\nАдрес: https://%s:%s%s\nЛогин: %s\nПароль: %s\n' "$DOMAIN" "$PANEL_PORT" "$PANEL_PATH" "$PANEL_LOGIN" "$PANEL_PASSWORD"
-printf '\nУчётные данные сохранены на VPS: %s и %s (root-only).\n' "$PANEL_ENV" "$PANEL_PASS"
+printf '\nСохраните пароль в менеджере паролей. Панель хранит только хеш.\n'
+unset PANEL_PASSWORD
 printf 'Важно: для доступа нужен TCP %s, для сайта 80/443. На CDN нестандартный порт может не проксироваться.\n' "$PANEL_PORT"
 printf 'Xray и native Telemt исходно остановлены. WEB и Psiphon устанавливаются отдельной службой; проверьте статус в панели.\n'

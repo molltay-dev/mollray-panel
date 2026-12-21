@@ -33,6 +33,7 @@ from cryptography.x509.oid import NameOID, ExtendedKeyUsageOID
 import protocols
 import provision
 import amneziawg
+import vault
 
 ROOT=Path('/var/lib/mollray-vpn')
 OPENVPN_CONFIG=Path('/etc/openvpn/server/mollray.conf')
@@ -71,12 +72,12 @@ def atomic(path,data,mode=0o600):
 def read_state(kind):
     path=folder(kind)/'state.json'
     if not path.exists(): return None
-    state=json.loads(path.read_text())
+    state=json.loads(vault.unseal(path.read_bytes(),kind))
     if not isinstance(state,dict): raise ValueError('Повреждён реестр VPN.')
     return state
 
 def write_state(kind,state):
-    atomic(folder(kind)/'state.json',json.dumps(state,ensure_ascii=False).encode())
+    atomic(folder(kind)/'state.json',vault.seal(json.dumps(state,ensure_ascii=False).encode(),kind))
 
 def package_installed(name):
     return shutil.which(name) is not None
@@ -345,7 +346,7 @@ def issue_cert(name,issuer_cert=None,issuer_key=None,server=False):
 
 def load_ca(directory):
     return (x509.load_pem_x509_certificate((directory/'ca.pem').read_bytes()),
-            serialization.load_pem_private_key((directory/'ca.key').read_bytes(),password=None))
+            serialization.load_pem_private_key(vault.unseal((directory/'ca.key').read_bytes(),'openvpn-ca'),password=None))
 
 def crl_bytes(directory,revoked):
     ca,key=load_ca(directory)
@@ -395,7 +396,7 @@ def start_openvpn(port):
     ROOT.chmod(0o711);directory.chmod(0o711)
     ca_key,ca=issue_cert('mollray OpenVPN CA')
     key,cert=issue_cert('mollray-openvpn',ca,ca_key,server=True)
-    for name,value in [('ca.pem',cert_pem(ca)),('ca.key',secret_pem(ca_key)),('server.pem',cert_pem(cert)),('server.key',secret_pem(key))]:
+    for name,value in [('ca.pem',cert_pem(ca)),('ca.key',vault.seal(secret_pem(ca_key),'openvpn-ca')),('server.pem',cert_pem(cert)),('server.key',secret_pem(key))]:
         atomic(directory/name,value)
     atomic(directory/'crl.pem',crl_bytes(directory,[]),0o644)
     cmd('openvpn','--genkey','tls-crypt-v2-server',str(directory/'tls-crypt-v2.key'))
@@ -714,7 +715,7 @@ PersistentKeepalive = 25
 
 def outline_settings():
     path=ROOT/OUTLINE_FILE
-    return json.loads(path.read_text()) if path.exists() else None
+    return json.loads(vault.unseal(path.read_bytes(),'outline')) if path.exists() else None
 
 def configure_outline(url,fingerprint):
     if not isinstance(url,str) or len(url)>512 or not isinstance(fingerprint,str): raise ValueError('Некорректный адрес API.')
@@ -725,7 +726,7 @@ def configure_outline(url,fingerprint):
     # Intentionally connect only to localhost; no browser-visible admin token.
     settings={'port':u.port,'path':u.path.rstrip('/'),'pin':pin}
     outline_call(settings,'GET','/server')
-    atomic(ROOT/OUTLINE_FILE,json.dumps(settings).encode())
+    atomic(ROOT/OUTLINE_FILE,vault.seal(json.dumps(settings).encode(),'outline'))
     return {'ok':True,'message':'Локальный Outline API проверен по SHA256 сертификата.'}
 
 def outline_call(settings,method,path,body=None):

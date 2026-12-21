@@ -366,7 +366,7 @@ class PsiphonV2Tests(unittest.TestCase):
         def execute(*argv,**kwargs):
             if argv[0]!='/bin/bash': return
             args.extend(argv[2:])
-            self.env.write_text(self.packet if expected=='packet' else self.socks)
+            self.env.write_text((self.packet if expected=='packet' else self.socks)+'IMAGE='+provision.PSIPHON_IMAGE+'\n')
         with patch.object(provision,'command',side_effect=execute),patch.object(provision,'active',return_value=True), \
                 patch.object(provision,'packet_available',return_value=tun),patch.object(provision.shutil,'which',return_value='/usr/bin/docker'), \
                 patch.object(provision,'download_psiphon_installer',return_value='pinned.sh'),patch.object(provision,'wait_psiphon') as wait:
@@ -375,11 +375,16 @@ class PsiphonV2Tests(unittest.TestCase):
         return args
 
     def test_clean_install_arguments_never_mix_the_two_modes(self):
-        self.assertEqual(self.simulate(None,'packet'),['--packet','--bulk-test-mb','0'])
+        self.assertEqual(self.simulate(None,'packet'),['--packet','--image',provision.PSIPHON_IMAGE,'--bulk-test-mb','0'])
         args=self.simulate(None,'socks',tun=False)
-        self.assertEqual(args[:-1],['--socks','--bulk-test-mb','0','--bind-loopback','--no-http','--socks-port'])
+        self.assertEqual(args[:-1],['--socks','--image',provision.PSIPHON_IMAGE,'--bulk-test-mb','0','--bind-loopback','--no-http','--socks-port'])
         self.assertGreater(int(args[-1]),1023)
         with self.assertRaises(provision.ProvisionError): self.simulate(None,'packet','packet',tun=False)
+
+    def test_switch_legacy_image_to_digest_without_changing_mode(self):
+        self.assertEqual(self.simulate(self.packet+'IMAGE=swarupsengupta2007/psiphon:latest\n','packet'),['--update'])
+        with self.assertRaises(provision.ProvisionError):
+            self.simulate(self.packet+'IMAGE=custom/image:latest\n','packet')
 
     def test_existing_v2_update_preserves_path_no_extra_flags(self):
         self.assertEqual(self.simulate(self.packet.replace('2.2','2.1'),'packet'),['--update'])
@@ -427,4 +432,6 @@ class PsiphonV2Tests(unittest.TestCase):
         if not os.environ.get('GITHUB_ACTIONS'): self.skipTest('Network integration on GitHub Actions only')
         script=provision.download_psiphon_installer(self.env.parent)
         subprocess.run(['bash','-n',str(script)],check=True,timeout=10)
+        self.assertNotIn(':latest',script.read_text())
+        self.assertIn(provision.PSIPHON_IMAGE,script.read_text())
         self.assertIn('VERSION='+provision.PSIPHON_VERSION+'\n',script.read_text())
