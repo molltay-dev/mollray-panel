@@ -103,3 +103,38 @@ class SessionTests(unittest.TestCase):
         entries=self.module.recent_events()
         self.assertNotIn('private-payload',str(entries))
         self.assertEqual(entries[0]['event'],'site_write')
+
+
+class InstallTests(unittest.TestCase):
+    def test_key_setup_preserves_existing_keys(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp,patch.object(vault,'KEYS',Path(tmp)/'keys'), \
+                patch.object(vault,'files',return_value=[]),patch.object(vault.grp,'getgrnam',return_value=SimpleNamespace(gr_gid=123)), \
+                patch.object(os,'chown'),patch.object(os,'fchown'):
+            vault.setup()
+            before=vault.key('audit')
+            self.assertNotEqual(before,vault.key('outline'))
+            self.assertEqual((vault.KEYS/'panel.key').stat().st_mode&0o777,0o640)
+            self.assertEqual((vault.KEYS/'agent.key').stat().st_mode&0o777,0o600)
+            vault.setup()
+            self.assertEqual(before,vault.key('audit'))
+            (vault.KEYS/'agent.key').unlink()
+            with self.assertRaises(ValueError): vault.setup()
+
+    @unittest.skipUnless(os.environ.get('GITHUB_ACTIONS'),'download pinned installers on CI')
+    def test_pinned_bootstrap_scripts(self):
+        import subprocess,re,hashlib
+        text=(test_mvp.ROOT/'install.sh').read_text()
+        scripts=re.findall(r'fetch_verified (https://raw\.githubusercontent\.com/\S+) (\w+\.sh) ([a-f0-9]{64})',text)
+        self.assertEqual(len(scripts),2)
+        with tempfile.TemporaryDirectory() as tmp:
+            for url,name,digest in scripts:
+                self.assertRegex(url,r'/[a-f0-9]{40}/')
+                script=Path(tmp)/name
+                subprocess.run(['curl','-fsSL','--retry','3',url,'-o',str(script)],check=True,timeout=60)
+                self.assertEqual(hashlib.sha256(script.read_bytes()).hexdigest(),digest)
+                subprocess.run(['bash','-n',str(script)],check=True)
+            edit=next(line for line in text.splitlines() if 'sed -i' in line and 'fetch_file' in line)
+            subprocess.run(['bash','-ec',edit],env={'STAGE':tmp,'PATH':os.environ['PATH']},check=True)
+            self.assertIn('fetch_file() { cp -- "$MOLLRAY_ARCHIVE" "$2"; }',(Path(tmp)/'telemt.sh').read_text())
+            subprocess.run(['sh','-n',tmp+'/telemt.sh'],check=True)

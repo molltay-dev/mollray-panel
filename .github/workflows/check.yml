@@ -17,10 +17,13 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends openvpn
-          python3 -m pip install -r requirements-ci.txt pip-audit==2.10.1
+          python3 -m venv "$RUNNER_TEMP/mollray-venv"
+          echo "$RUNNER_TEMP/mollray-venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/mollray-venv/bin/python" -m pip install -r requirements-ci.txt pip-audit==2.10.1
           npm ci --ignore-scripts
       - name: Check Python and Node dependency advisories
         run: |
+          python3 -m pip check
           python3 -m pip_audit --strict -r requirements-ci.txt
           npm audit --audit-level=moderate
       - name: Download pinned Xray integration binary
