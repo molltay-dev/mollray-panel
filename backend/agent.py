@@ -30,6 +30,7 @@ import provision
 import egress
 import protocols
 import native_vpn
+import vault
 
 SOCKET = pathlib.Path('/run/mollray/agent.sock')
 XRAY_CONFIG = pathlib.Path('/usr/local/etc/xray/config.json')
@@ -95,8 +96,9 @@ def make_backup(path, key):
     name = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
     target = BACKUPS / (key + '-' + name)
     if path.exists():
-        shutil.copy2(path, target)
-        os.chmod(target, 0o600)
+        data=path.read_bytes()
+        if key=='subscriptions': data=vault.unseal(data,'feeds.json')
+        vault.replace(target,vault.seal(data,'backup/'+target.name))
     copies = sorted(BACKUPS.glob(key + '-*'), reverse=True)
     for old in copies[10:]:
         old.unlink(missing_ok=True)

@@ -15,6 +15,7 @@ import string
 import tempfile
 import urllib.parse
 import uuid
+import vault
 from datetime import datetime, timezone
 import time
 
@@ -57,7 +58,7 @@ def validate_path(path, panel_path=''):
 def load():
     if not STATE.exists():
         return []
-    value=json.loads(STATE.read_text())
+    value=json.loads(vault.unseal(STATE.read_bytes(),STATE.name))
     if not isinstance(value,list) or len(value)>MAX_RECORDS:
         raise SubscriptionError('Повреждён реестр подписок.')
     return value
@@ -75,7 +76,7 @@ def publish(records, path=None):
     fd,tmp=tempfile.mkstemp(prefix='.feeds-',dir=path.parent)
     try:
         with os.fdopen(fd,'wb') as stream:
-            stream.write(data)
+            stream.write(vault.seal(data,path.name))
             stream.flush()
             os.fsync(stream.fileno())
         os.chown(tmp,0,group)
@@ -511,7 +512,7 @@ def profile_path():
 
 def list_profiles():
     file=profile_path()
-    custom=json.loads(file.read_text()) if file.exists() else []
+    custom=json.loads(vault.unseal(file.read_bytes(),file.name)) if file.exists() else []
     if not isinstance(custom,list) or len(custom)>40: raise SubscriptionError('Повреждён реестр маршрутов.')
     return [dict(x,builtin=True) for x in builtin_profiles()]+custom
 

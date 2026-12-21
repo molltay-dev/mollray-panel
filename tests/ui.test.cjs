@@ -612,3 +612,18 @@ test('Psiphon 2.2 packet interface renders without a SOCKS listener and preserve
  await waitFor(()=>d.querySelector('#alert').textContent==='Готово'&&button('Сохранить Psiphon'));
  }finally{dom.window.close()}
 });
+
+test('Security lists sessions as text and revokes another device using its public id',async()=>{
+ const state={ok:true,sessions:[{current:true,id:'current',ip:'127.0.0.1',created:1,last:1,expires:2},{current:false,id:'remote',device:'<img src=x>',ip:'192.0.2.1',created:1,last:1,expires:2}],events:[{time:1,code:303,event:'login',ip:'127.0.0.1'}]};
+ const {dom,d,button,calls}=await setup(config,{'api/security':state,'api/security/revoke':()=>{state.sessions.pop();return {ok:true}}},'Безопасность');
+ try{
+ await waitFor(()=>button('Завершить сессию'));
+ assert.equal(d.querySelectorAll('.session-entry').length,2);
+ assert.equal(d.querySelector('.session-entry img'),null);
+ assert.match(d.querySelector('.audit-entry').textContent,/Вход/);
+ button('Завершить сессию').click();
+ await waitFor(()=>d.querySelectorAll('.session-entry').length===1);
+ assert.deepEqual(JSON.parse(calls.find(c=>c.url==='api/security/revoke').options.body),{id:'remote'});
+ assert.equal(button('Завершить остальные'),undefined);
+ }finally{dom.window.close()}
+});

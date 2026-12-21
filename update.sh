@@ -12,7 +12,11 @@ cd -- "$(dirname -- "$0")"
 for tool in node git nginx python3 systemctl flock; do
     command -v "$tool" >/dev/null || { echo "Не найдена необходимая команда: $tool" >&2; exit 1; }
 done
-python3 -c 'import cryptography, qrcode' || { echo 'Нужны python3-cryptography и python3-qrcode.' >&2; exit 1; }
+python3 -c 'import qrcode; from cryptography.hazmat.primitives.ciphers.aead import AESGCM' || { echo 'Нужны python3-cryptography и python3-qrcode.' >&2; exit 1; }
+apt-get --simulate check
+# Keep the administrator's package policy. Never upgrade the host silently.
+pending=$(LC_ALL=C apt list --upgradable 2>/dev/null | awk -F/ '/^(python3-cryptography|python3-qrcode|openssl|libssl3(t64)?|nginx|curl|git|docker.io|openvpn|certbot)\// {print $1}')
+if [[ -n $pending ]]; then printf 'Есть обновления пакетов ОС\n%s\n' "$pending"; fi
 COMMIT=$(git rev-parse HEAD)
 [[ $COMMIT =~ ^[0-9a-f]{40}$ ]] || exit 1
 [[ -z ${MOLLRAY_UPDATE_COMMIT:-} || $COMMIT == "$MOLLRAY_UPDATE_COMMIT" ]] || { echo 'SHA не совпадает.' >&2; exit 1; }
@@ -34,13 +38,21 @@ BACKUP=$(mktemp -d /root/mollray-backup.XXXXXXXX)
 mkdir "$BACKUP/app"
 cp -a /opt/mollray/. "$BACKUP/app/"
 cp -a /etc/nginx/sites-available/mollray.conf "$BACKUP/nginx.conf"
+DROPIN=/etc/systemd/system/mollray-panel.service.d/90-mollray-audit.conf
+if [[ -f $DROPIN ]]; then cp -a "$DROPIN" "$BACKUP/old-dropin"; fi
 rollback=0
 restore() {
     code=$?
     trap - EXIT
     if (( rollback )); then
         echo 'Ошибка проверки новой версии. Восстанавливаем предыдущие файлы и Nginx.' >&2
-        for f in subscriptions.py metrics.py updater.py deploy.py provision.py egress.py protocols.py native_vpn.py amneziawg.py COMMIT; do
+        systemctl stop mollray-panel mollray-agent || true
+        if [[ -f "$BACKUP/migration" ]]; then
+            python3 backend/vault.py rollback "$BACKUP/migration" || { echo "Не удалось восстановить данные. Службы остановлены. Журнал в $BACKUP" >&2; exit 1; }
+        fi
+        if [[ -f "$BACKUP/old-dropin" ]]; then cp -a "$BACKUP/old-dropin" "$DROPIN"; else rm -f "$DROPIN"; fi
+        systemctl daemon-reload
+        for f in dependency-report vault.py subscriptions.py metrics.py updater.py deploy.py provision.py egress.py protocols.py native_vpn.py amneziawg.py COMMIT; do
             [[ -e "$BACKUP/app/$f" ]] || rm -f "/opt/mollray/$f"
         done
         [[ -d "$BACKUP/app/incy_link_encoder" ]] || rm -rf /opt/mollray/incy_link_encoder
@@ -52,12 +64,21 @@ restore() {
     exit "$code"
 }
 trap restore EXIT
+python3 backend/vault.py setup
 rollback=1
+systemctl stop mollray-panel mollray-agent
+python3 backend/vault.py migrate "$BACKUP/migration"
+install -d -m 0700 -o mollray -g mollray /var/lib/mollray-audit
+install -d -m 0755 "$(dirname "$DROPIN")"
+printf '[Service]\nReadWritePaths=/var/lib/mollray-audit\n' > "$DROPIN"
+systemctl daemon-reload
 
-install -m 0755 backend/agent.py backend/server.py backend/subscriptions.py backend/metrics.py backend/updater.py backend/deploy.py backend/provision.py backend/egress.py backend/protocols.py backend/native_vpn.py backend/amneziawg.py /opt/mollray/
+install -m 0755 backend/vault.py backend/agent.py backend/server.py backend/subscriptions.py backend/metrics.py backend/updater.py backend/deploy.py backend/provision.py backend/egress.py backend/protocols.py backend/native_vpn.py backend/amneziawg.py /opt/mollray/
 install -d -m 0755 /opt/mollray/incy_link_encoder
 install -m 0644 backend/incy_link_encoder/__init__.py backend/incy_link_encoder/_keymat.py backend/incy_link_encoder/LICENSE /opt/mollray/incy_link_encoder/
 install -m 0644 frontend/index.html frontend/style.css frontend/app.js /opt/mollray/frontend/
+printf '%s\n' "$pending" > /opt/mollray/dependency-report
+chmod 0644 /opt/mollray/dependency-report
 systemctl restart mollray-agent mollray-panel
 
 # Check an actual request to the agent and the loopback HTTP login page.

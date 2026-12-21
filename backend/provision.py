@@ -45,6 +45,7 @@ TELEMT_ASSETS={
     'aarch64':('telemt-aarch64-linux-gnu.tar.gz','f0d3d06d029f2b21dc66a44069bcc7bd20d32fcb34b5867c5250cee647785de6'),
 }
 PSIPHON_VERSION='2.2'
+PSIPHON_IMAGE='swarupsengupta2007/psiphon@sha256:3cf186a38868eb89d23c6c53357565df935dd91a50dec1117e44fab29262aedc'
 PSIPHON_REF='a7e1c2311cb2bce13e282380951db6d44e838bf5'
 PSIPHON_SHA256='0c32a7d853c62ff530ed4ff0f4b1761cfa835cdbff21b85ca8706b6c724e9907'
 PSIPHON_MODES=('auto','packet','socks')
@@ -367,6 +368,10 @@ def psiphon_fields(path):
     fields={}
     for line in path.read_text().splitlines():
         key,sep,value=line.partition('=')
+        if key=='IMAGE' and sep:
+            if key in fields: raise ProvisionError('Повтор IMAGE в настройках Psiphon.')
+            fields[key]=value
+            continue
         if not sep or key not in ('VERSION','MODE','INSTANCE','BIND','SOCKS_PORT','HTTP_PORT','PUBLISH_HTTP','EGRESS_REGION','TUN_DEV','TUN_ADDR'):
             continue
         if key in fields or not re.fullmatch(r'[A-Za-z0-9.:_-]*',value):
@@ -433,6 +438,14 @@ def download_psiphon_installer(tmp):
     download('https://raw.githubusercontent.com/Chara-Freedom/vps-psiphon/'+PSIPHON_REF+'/psiphon_install.sh',script,2_000_000)
     if hashlib.sha256(script.read_bytes()).hexdigest()!=PSIPHON_SHA256:
         raise ProvisionError('SHA256 установщика Psiphon не совпадает.')
+    # Upstream --update restores IMAGE from /etc/default and disallows --image.
+    # Keep every other flag, but force the reviewed multi-architecture digest.
+    source=script.read_text()
+    stored='V="$(stored IMAGE)";         [ -n "$V" ] && IMAGE="$V"'
+    if source.count(stored)!=1 or source.count('swarupsengupta2007/psiphon:latest')!=3:
+        raise ProvisionError('Изменился формат параметров Docker в установщике.')
+    source=source.replace(stored,'IMAGE='+PSIPHON_IMAGE)
+    script.write_text(source.replace('swarupsengupta2007/psiphon:latest',PSIPHON_IMAGE))
     return script
 
 def legacy_psiphon_mode(fields,requested):
@@ -476,6 +489,8 @@ def install_psiphon(requested='auto'):
     existing=PSIPHON_ENV.exists()
     if existing:
         fields=psiphon_fields(PSIPHON_ENV)
+        if fields.get('IMAGE') not in (None,PSIPHON_IMAGE,'swarupsengupta2007/psiphon:latest','swarupsengupta2007/psiphon'):
+            raise ProvisionError('Обнаружен пользовательский образ Psiphon. Автоматическая замена отключена.')
         version=fields.get('VERSION','')
         mode=fields.get('MODE','socks')
         endpoint=() if mode=='packet' else psiphon_endpoint(fields)
@@ -483,7 +498,7 @@ def install_psiphon(requested='auto'):
             raise ProvisionError('Обновление Psiphon 2.x сохраняет текущий режим.')
         current=tuple(map(int,version.split('.'))) if version else ()
         target=tuple(map(int,PSIPHON_VERSION.split('.')))
-        if not current or current>=target:
+        if not current or current>target or (current==target and fields.get('IMAGE')==PSIPHON_IMAGE):
             if active('vps-psiphon'):
                 try:
                     psiphon_probe(*endpoint)
@@ -498,7 +513,7 @@ def install_psiphon(requested='auto'):
     else:
         mode=requested
         if mode=='auto': mode='packet' if packet_available() else 'socks'
-        args=['--'+mode,'--bulk-test-mb','0']
+        args=['--'+mode,'--image',PSIPHON_IMAGE,'--bulk-test-mb','0']
         if mode=='socks':
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1',0))
@@ -515,7 +530,7 @@ def install_psiphon(requested='auto'):
         script=download_psiphon_installer(Path(tmp))
         command('/bin/bash',str(script),*args,timeout=600)
     installed=psiphon_fields(PSIPHON_ENV)
-    if installed.get('VERSION')!=PSIPHON_VERSION or installed.get('MODE')!=mode:
+    if installed.get('VERSION')!=PSIPHON_VERSION or installed.get('MODE')!=mode or installed.get('IMAGE')!=PSIPHON_IMAGE:
         raise ProvisionError('Проверка версии и режима Psiphon после установки не прошла.')
     phase('psiphon','Проверка HTTPS через '+mode+'.')
     wait_psiphon(mode)

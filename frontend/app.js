@@ -1,6 +1,6 @@
 'use strict';
 let leaveGuard=null;
-const routes={overview:'Обзор',inbounds:'Подключения',vpn:'VPN-протоколы',subscriptions:'Подписки',updates:'Обновления',components:'Дополнительные компоненты',telemt:'Telegram Proxy',integrations:'WEB Proxy',egress:'DNS',psiphon:'Psiphon',routing:'Маршрутизация',outbounds:'Исходящие соединения',balancers:'Балансировщики',routingJson:'Routing JSON',profiles:'Персональные маршруты',xray:'Xray JSON',services:'Службы',website:'Сайт Nginx',logs:'Журналы',about:'О проекте'};
+const routes={overview:'Обзор',inbounds:'Подключения',vpn:'VPN-протоколы',subscriptions:'Подписки',updates:'Обновления',components:'Дополнительные компоненты',telemt:'Telegram Proxy',integrations:'WEB Proxy',egress:'DNS',psiphon:'Psiphon',routing:'Маршрутизация',outbounds:'Исходящие соединения',balancers:'Балансировщики',routingJson:'Routing JSON',profiles:'Персональные маршруты',xray:'Xray JSON',services:'Службы',website:'Сайт Nginx',logs:'Журналы',security:'Безопасность',about:'О проекте'};
 const names={nginx:'Nginx',xray:'Xray Core',telemt:'Telemt','mollray-panel':'mollray UI','mollray-agent':'Локальный агент','certbot.timer':'Certbot / таймер'};
 const $=id=>document.getElementById(id);
 const create=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n};
@@ -111,7 +111,7 @@ async function services(){const view=root();try{const data=await request('status
 async function website(){const view=root();try{const data=await request('site');const box=create('section',undefined,'box');box.append(create('div','Nginx / статический сайт','tag'),create('h2','Редактор index.html'),create('p','Редактируется только /var/www/mollray/index.html. Системная конфигурация Nginx из браузера пока недоступна.','muted'));const editor=create('textarea',undefined,'editor');editor.value=data.content;editor.spellcheck=false;const controls=create('div',undefined,'toolbar');controls.append(button('Проверить Nginx',()=>act(()=>request('nginx/test','POST',{}))),button('Сохранить HTML',async()=>{await act(()=>request('site/save','POST',{content:editor.value}))},'primary'));box.append(editor,controls);view.replaceChildren(box)}catch(error){view.replaceChildren(create('div',error.message,'notice'))}}
 async function logs(){const view=root();const box=create('section',undefined,'box');const controls=create('div',undefined,'toolbar');const select=create('select');for(const s of ['nginx','xray','telemt','mollray-panel','mollray-agent']){const opt=create('option',s);opt.value=s;select.append(opt)}const output=create('pre','', 'log');const refresh=async()=>{output.textContent='Получение журнала…';try{const result=await request('logs?service='+encodeURIComponent(select.value));output.textContent=result.content||'Журнал пуст.'}catch(error){output.textContent=error.message}};controls.append(select,button('↻ Обновить журнал',refresh));select.onchange=refresh;box.append(create('h2','Журналы сервисов'),create('p','Последние 75 строк. Секреты могут встречаться в журналах сторонних сервисов — не публикуйте их.','muted'),controls,output);view.replaceChildren(box);await refresh()}
 function about(){const view=$('view');const box=create('section',undefined,'box');box.append(create('h2','Developer MVP'),create('p','Этот выпуск обеспечивает реальные статусы, управление разрешёнными службами, редактирование Xray JSON и HTML сайта, диагностику Nginx и просмотр журналов.','muted'),create('p','Developer v0.5: подписки, мастер REALITY, метрики сервера и обновления панели. WireGuard/AmneziaWG, DNS, маршрутизация, мультихопы и multi-VPS пока не реализованы.','muted'),create('p','Безопасность: веб-процесс работает без root, операции выполняет ограниченный агент через локальный Unix-сокет. Панель доступна только после входа.','muted'));view.replaceChildren(box)}
-async function render(){navigation();$('title').textContent=routes[page];const current=page;switch(current){case 'overview':return overview();case 'inbounds':return inbounds();case 'vpn':return vpnPage();case 'subscriptions':return subscriptionPage();case 'updates':return updatePage();case 'components':return componentsPage();case 'telemt':return telegramPage();case 'integrations':return integrationsPage();case 'egress':return egressPage('dns');case 'psiphon':return egressPage('psiphon');case 'routing':return routingPage();case 'outbounds':return workspacePage('outbounds');case 'balancers':return workspacePage('balancers');case 'routingJson':return workspacePage('routing');case 'profiles':return profilesPage();case 'xray':return xray();case 'services':return services();case 'website':return website();case 'logs':return logs();default:return about()}}
+async function render(){navigation();$('title').textContent=routes[page];const current=page;switch(current){case 'overview':return overview();case 'inbounds':return inbounds();case 'vpn':return vpnPage();case 'subscriptions':return subscriptionPage();case 'updates':return updatePage();case 'components':return componentsPage();case 'telemt':return telegramPage();case 'integrations':return integrationsPage();case 'egress':return egressPage('dns');case 'psiphon':return egressPage('psiphon');case 'routing':return routingPage();case 'outbounds':return workspacePage('outbounds');case 'balancers':return workspacePage('balancers');case 'routingJson':return workspacePage('routing');case 'profiles':return profilesPage();case 'xray':return xray();case 'services':return services();case 'website':return website();case 'logs':return logs();case 'security':return securityPage();default:return about()}}
 $('refresh').onclick=()=>{if(busy)return;if(leaveGuard&&!leaveGuard())return;leaveGuard=null;render()};(async()=>{try{const res=await request('session');csrf=res.csrf;await render()}catch(error){flash(error.message,true)}})();
 
 function field(parent,label,value='',options=null,type='text'){
@@ -256,6 +256,41 @@ async function subscriptionPage(){
  panel.append(create('p','Ссылка — секрет доступа. Кнопка Happ crypt5 отправляет URL внешнему сервису Happ. INCY crypt1 скрывает URL, но не обеспечивает самостоятельной защиты от извлечения.','muted'),formatBox,output,controls,qr,button('Закрыть',()=>panel.remove()));view.append(panel);panel.scrollIntoView({block:'start'});
  }
  draw();
+ }catch(e){if(view.isConnected)view.replaceChildren(create('p',e.message,'notice'))}
+}
+async function securityPage(){
+ const view=root();
+ try{
+ const data=await request('security');
+ if(!view.isConnected)return;
+ const sessions=create('section',undefined,'box'),events=create('section',undefined,'box');
+ const when=t=>new Date(t*1000).toLocaleString('ru-RU');
+ const revoke=async id=>{
+ const result=await act(()=>request('security/revoke','POST',{id}));
+ if(result&&view.isConnected)await securityPage()
+ };
+ sessions.append(create('h2','Активные сессии'),create('p','Сессии действуют 8 часов. Перезапуск панели завершает все сессии.','muted'));
+ if(data.packages?.length)sessions.append(create('p','При последнем обновлении панели APT показывал доступные обновления для пакетов '+data.packages.join(', ')+'.','notice'));
+ const bar=create('div',undefined,'toolbar');
+ bar.append(button('Обновить',securityPage));
+ if(data.sessions.some(s=>!s.current))bar.append(button('Завершить остальные',()=>revoke('others'),'danger'));
+ sessions.append(bar);
+ for(const s of data.sessions){
+ const row=create('article',undefined,'session-entry');
+ row.append(create('strong',(s.current?'Текущая сессия · ':'')+s.ip),create('p',s.device||'Браузер неизвестен','muted'),
+ create('p','Вход '+when(s.created)+' · Активность '+when(s.last)+' · До '+when(s.expires),'small'));
+ if(!s.current)row.append(button('Завершить сессию',()=>revoke(s.id),'danger'));
+ sessions.append(row)
+ }
+ events.append(create('h2','Журнал действий'),create('p','Последние 100 событий. Код показывает результат HTTP-запроса. Для фоновых задач проверьте итог в разделе компонента.','muted'));
+ if(data.warning)events.append(create('p',data.warning,'notice'));
+ const labels={login:'Вход',logout:'Выход',request:'Запрос API',revoke_others:'Завершение остальных сессий',revoke_session:'Отзыв сессии',service:'Управление службой',site_write:'Изменение сайта',xray_apply:'Изменение Xray',update_start:'Запуск обновления',telemt_apply:'Настройка Telemt',subscription_save:'Изменение подписки',subscription_crypto:'Экспорт подписки',integrations_start:'Проверка компонентов',egress_apply:'Настройка DNS / Psiphon',routing_apply:'Сохранение маршрутов',qr:'Создание QR-кода'};
+ for(const event of data.events){
+ const row=create('div',undefined,'audit-entry');
+ row.append(create('span',when(event.time)),create('strong',labels[event.event]||event.event),create('span',event.ip),create('span',String(event.code),event.code>=400?'pill down':'pill up'));
+ events.append(row)
+ }
+ view.replaceChildren(sessions,events)
  }catch(e){if(view.isConnected)view.replaceChildren(create('p',e.message,'notice'))}
 }
 async function updatePage(){

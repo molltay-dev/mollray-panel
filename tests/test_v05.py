@@ -292,7 +292,7 @@ class PublicWebTests(unittest.TestCase):
         self.module.SITE_DOMAIN=DOMAIN
         cfg=config()
         self.record=subs.project(cfg,create_record(cfg,['raw']),DOMAIN,lambda private:PUB)[0]
-        subs.STATE.write_text(json.dumps([self.record]))
+        subs.STATE.write_bytes(subs.vault.seal(json.dumps([self.record]).encode(),'feeds.json'))
     def test_public_feed_only_not_admin(self):
         headers={'X-MollRay-Public':'1'}
         code,head,body=self.call('GET',self.record['path'],headers=headers)
@@ -332,7 +332,7 @@ class PublicWebTests(unittest.TestCase):
             self.module.encrypted_subscription({'id':self.record['id'],'provider':'incy','format':'invalid'})
     def test_expired_public_feed_returns_warning_and_usage(self):
         self.record.update(expires='2000-01-01',trafficGb=10,usageUp=42,usageDown=58,feed='')
-        subs.STATE.write_text(json.dumps([self.record]))
+        subs.STATE.write_bytes(subs.vault.seal(json.dumps([self.record]).encode(),'feeds.json'))
         headers={'X-MollRay-Public':'1'}
         code,response,body=self.call('GET',self.record['path'],headers=headers)
         self.assertEqual(code,200)
@@ -344,7 +344,7 @@ class PublicWebTests(unittest.TestCase):
         self.assertEqual(json.loads(body)[0]['outbounds'][0]['protocol'],'blackhole')
     def test_hwid_denied_feed_only_returns_warning(self):
         self.record.update(hwidLimit=1)
-        subs.STATE.write_text(json.dumps([self.record]))
+        subs.STATE.write_bytes(subs.vault.seal(json.dumps([self.record]).encode(),'feeds.json'))
         with patch.object(self.module,'ask_agent',return_value={'ok':True,'reason':'Превышен лимит HWID'}) as agent:
             code,response,body=self.call('GET',self.record['path'],headers={'X-MollRay-Public':'1','X-HWID':'device2'})
         self.assertEqual(code,200)
@@ -359,7 +359,7 @@ class PublicWebTests(unittest.TestCase):
         self.assertEqual(len(base64.b64decode(result['link'].split('crypt4/',1)[1])),512)
     def test_public_route_header_and_per_node_export(self):
         self.record.update(routeProfile='ru',routeOverrides={'raw':'ch'})
-        subs.STATE.write_text(json.dumps([self.record]))
+        subs.STATE.write_bytes(subs.vault.seal(json.dumps([self.record]).encode(),'feeds.json'))
         headers={'X-MollRay-Public':'1','User-Agent':'INCY'}
         code,response,body=self.call('GET',self.record['path']+'?node=raw',headers=headers)
         self.assertEqual(code,200)

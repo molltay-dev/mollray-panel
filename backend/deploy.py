@@ -18,6 +18,9 @@ def panel_port():
     raise ValueError('Не найден loopback-порт панели.')
 
 def migrate_text(text,port):
+    # Keep random management paths out of the default access log on upgrade.
+    text=re.sub(r'(?m)^(    location \^~ /[A-Za-z0-9]{20}/[A-Za-z0-9]{20}/ \{\n)(?=        proxy_pass http://127\.0\.0\.1:)',
+                r'\1        access_log off;\n',text)
     marker='    # MOLLRAY_PUBLIC_FEEDS_V1'
     if marker in text:
         if f'proxy_pass http://127.0.0.1:{port};' not in text:
